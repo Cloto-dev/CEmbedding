@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import mmap
 import os
 import platform as _platform
 import sys
@@ -223,20 +224,35 @@ class _BatchRunner:
     share the next one. The batch is capped at ``max_batch`` texts, except
     that the first request of a run is always taken whole — splitting one
     caller's texts across runs would buy nothing and would break the promise
-    that a batch is embedded together. ``max_batch=0`` means every request
-    gets its own run.
+    that a batch is embedded together (``per_text`` below is the exception).
+    ``max_batch=0`` means every request gets its own run.
 
     ``run`` is called only from the drain loop, and at most one drain loop
     exists at a time, which is what serializes access to the session (this
     replaced a per-provider ``asyncio.Lock``).
+
+    ``per_text`` makes every run carry one text. A provider sets it when its
+    graph quantizes activations dynamically (see
+    ``_graph_quantizes_activations``): such a graph computes one quantization
+    scale over the whole batch, so a text's vector would depend on the texts
+    it happened to share a run with. One text per run makes the vector the one
+    the text gets alone, whether or not its request was merged, and whatever
+    else the caller sent with it. Requests are still queued and merged; only
+    the runs are split.
     """
 
-    def __init__(self, run, max_batch: int):
+    def __init__(self, run, max_batch: int, *, per_text: bool = False):
         #: ``callable(list[str]) -> list[list[float]]``, run in the default executor.
         self._run = run
         self._max_batch = max_batch
+        self.per_text = per_text
         self._queue: deque[tuple[list[str], asyncio.Future]] = deque()
         self._drain_task: asyncio.Task | None = None
+
+    def _run_batch(self, texts: list[str]) -> list[list[float]]:
+        if not self.per_text:
+            return self._run(texts)
+        return [row for text in texts for row in self._run([text])]
 
     async def submit(self, texts: list[str]) -> list[list[float]]:
         """Embed ``texts``, possibly inside a run shared with other callers."""
@@ -275,7 +291,7 @@ class _BatchRunner:
             if not waiters:  # everything queued had been cancelled
                 continue
             try:
-                rows = await loop.run_in_executor(None, self._run, batch)
+                rows = await loop.run_in_executor(None, self._run_batch, batch)
             except Exception as exc:
                 # The whole run failed, so every caller in it fails — but the
                 # loop keeps going, or one bad request would strand every
@@ -291,6 +307,23 @@ class _BatchRunner:
                 if not future.done():
                     future.set_result(rows[start : start + count])
                 start += count
+
+
+def _graph_quantizes_activations(model_path: str) -> bool:
+    """Whether the ONNX graph quantizes activations with a scale taken at run time.
+
+    ``DynamicQuantizeLinear`` computes one scale and zero point over its whole
+    input tensor, so in a batched run every sequence, padding included, sets
+    the quantization of every other one (the int8 bge-m3 graph has 96 such
+    nodes). Weight-only and fp32 graphs do not have the node.
+
+    The operator names are plain strings in the graph file itself (external
+    weight files hold tensors only), so a byte search answers this without
+    parsing the model or depending on the ``onnx`` package.
+    """
+    with open(model_path, "rb") as f:
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            return m.find(b"DynamicQuantizeLinear") != -1
 
 
 # ============================================================
@@ -674,6 +707,7 @@ class OnnxMiniLMProvider(EmbeddingProvider):
         providers = _select_ort_providers()
 
         self._session = _create_ort_session(model_path, providers)
+        self._runner.per_text = _graph_quantizes_activations(model_path)
         self._tokenizer = Tokenizer.from_file(tokenizer_path)
         # MiniLM positional embeddings cap at 512 — clamp ONNX_MAX_SEQ_LEN.
         miniml_seq_len = min(ONNX_MAX_SEQ_LEN, 512)
@@ -692,11 +726,12 @@ class OnnxMiniLMProvider(EmbeddingProvider):
         self._loaded_files = {"graph": model_path, "tokenizer": tokenizer_path}
 
         logger.info(
-            "ONNX MiniLM provider initialized (dir=%s, seq_len=%d, requested=%s, active=%s)",
+            "ONNX MiniLM provider initialized (dir=%s, seq_len=%d, requested=%s, active=%s, one_text_per_run=%s)",
             self._model_dir,
             miniml_seq_len,
             providers,
             self._session.get_providers(),
+            self._runner.per_text,
         )
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
@@ -950,6 +985,7 @@ class OnnxBgeM3Provider(EmbeddingProvider):
 
         providers = _select_ort_providers()
         self._session = _create_ort_session(model_path, providers)
+        self._runner.per_text = _graph_quantizes_activations(model_path)
         self._tokenizer = Tokenizer.from_file(tokenizer_path)
         bge_seq_len = min(ONNX_MAX_SEQ_LEN, 8192)
         # XLM-RoBERTa pad token is <pad> (id=1)
@@ -961,11 +997,12 @@ class OnnxBgeM3Provider(EmbeddingProvider):
         self._loaded_files = {"graph": model_path, "tokenizer": tokenizer_path}
 
         logger.info(
-            "ONNX BGE-M3 provider initialized (dir=%s, seq_len=%d, requested=%s, active=%s)",
+            "ONNX BGE-M3 provider initialized (dir=%s, seq_len=%d, requested=%s, active=%s, one_text_per_run=%s)",
             self._model_dir,
             bge_seq_len,
             providers,
             self._session.get_providers(),
+            self._runner.per_text,
         )
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
@@ -1059,6 +1096,7 @@ class OnnxJinaV5NanoProvider(EmbeddingProvider):
 
         providers = _select_ort_providers()
         self._session = self._create_session_with_fallback(model_path, providers)
+        self._runner.per_text = _graph_quantizes_activations(model_path)
         self._tokenizer = Tokenizer.from_file(tokenizer_path)
         # jina-v5-nano supports up to 8K context via RoPE.
         # Pad to longest in batch (see the MiniLM provider note): fixed-length
@@ -1075,12 +1113,13 @@ class OnnxJinaV5NanoProvider(EmbeddingProvider):
             self._loaded_files["weights"] = external_data
 
         logger.info(
-            "ONNX Jina-v5-nano provider initialized (dir=%s, variant=%s, seq_len=%d, requested=%s, active=%s)",
+            "ONNX Jina-v5-nano provider initialized (dir=%s, variant=%s, seq_len=%d, requested=%s, active=%s, one_text_per_run=%s)",
             self._model_dir,
             EMBEDDING_MODEL_VARIANT,
             ONNX_MAX_SEQ_LEN,
             providers,
             self._session.get_providers(),
+            self._runner.per_text,
         )
 
     def _create_session_with_fallback(self, model_path: str, providers: list):

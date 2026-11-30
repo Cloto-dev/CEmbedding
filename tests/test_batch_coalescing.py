@@ -12,6 +12,7 @@ padding tests, self-skips where the model was never downloaded.
 """
 
 import asyncio
+import importlib.util
 import os
 import threading
 
@@ -233,3 +234,166 @@ def test_a_negative_cap_is_rejected_at_import(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     with pytest.raises(ValueError, match="EMBEDDING_MAX_BATCH"):
         spec.loader.exec_module(module)
+
+
+class BatchDependentModel(FakeModel):
+    """A model whose rows depend on the batch, as a dynamically quantized graph's do.
+
+    Each row carries the size of the run it came from, so any text that shared
+    a run with another comes back different from the same text embedded alone.
+    """
+
+    def __call__(self, texts: list[str]) -> list[list[float]]:
+        rows = super().__call__(texts)
+        return [row + [float(len(texts))] for row in rows]
+
+
+def _alone_row(text: str) -> list[float]:
+    return [float(len(text)), float(hash(text) % 1000), 1.0]
+
+
+async def test_per_text_runs_give_every_text_its_alone_vector_when_requests_merge():
+    model = BatchDependentModel(block_first=True)
+    runner = _BatchRunner(model, max_batch=64, per_text=True)
+
+    tasks = [asyncio.create_task(runner.submit([f"text {i}"])) for i in range(16)]
+    await asyncio.sleep(0.05)
+    model.release()
+    results = await _within(asyncio.gather(*tasks))
+
+    assert all(len(b) == 1 for b in model.batches), model.batches
+    for i, result in enumerate(results):
+        assert result == [_alone_row(f"text {i}")], f"caller {i} got a batch-dependent row"
+
+
+async def test_per_text_runs_split_a_multi_text_request():
+    model = BatchDependentModel()
+    runner = _BatchRunner(model, max_batch=64, per_text=True)
+    texts = ["first", "a second, longer text", "third"]
+
+    result = await _within(runner.submit(texts))
+
+    assert model.batches == [[t] for t in texts]
+    assert result == [_alone_row(t) for t in texts]
+
+
+async def test_without_per_text_a_batch_dependent_model_leaks_the_batch():
+    """The control for the two tests above: the fake model really is batch-dependent."""
+    model = BatchDependentModel()
+    runner = _BatchRunner(model, max_batch=64)
+    texts = ["first", "second"]
+
+    result = await _within(runner.submit(texts))
+
+    assert result != [_alone_row(t) for t in texts]
+
+
+def test_a_dynamically_quantized_graph_is_detected(tmp_path):
+    from cembedding.server import _graph_quantizes_activations
+
+    quantized = tmp_path / "quantized.onnx"
+    quantized.write_bytes(b"\x08\x07" + b"\x00" * 4096 + b"DynamicQuantizeLinear" + b"\x00" * 4096)
+    plain = tmp_path / "plain.onnx"
+    plain.write_bytes(b"\x08\x07" + b"\x00" * 4096 + b"MatMulInteger QuantizeLinear MatMul" + b"\x00" * 4096)
+
+    assert _graph_quantizes_activations(str(quantized)) is True
+    assert _graph_quantizes_activations(str(plain)) is False
+
+
+@pytest.mark.parametrize(
+    "provider_name,graph_name",
+    [
+        ("OnnxMiniLMProvider", "model.onnx"),
+        ("OnnxBgeM3Provider", "model.onnx"),
+        ("OnnxJinaV5NanoProvider", None),
+    ],
+)
+@pytest.mark.parametrize("quantized", [True, False])
+async def test_every_local_onnx_provider_runs_one_text_at_a_time_on_a_quantized_graph(
+    provider_name, graph_name, quantized, tmp_path, monkeypatch
+):
+    """The detection has to reach each provider's runner, read from the graph it loads.
+
+    The session and tokenizer are stubbed, and onnxruntime is stood in for when
+    it is not installed (the CI job installs only the dev extra), so only the
+    path from the graph file to the runner is exercised.
+    """
+    import sys
+    import types
+
+    import tokenizers
+
+    from cembedding import server
+    from cembedding.download_model import JINA_VARIANT_STEMS
+
+    graph_name = graph_name or f"{JINA_VARIANT_STEMS[server.EMBEDDING_MODEL_VARIANT]}.onnx"
+    op = b"DynamicQuantizeLinear" if quantized else b"MatMul"
+    (tmp_path / graph_name).write_bytes(b"\x00" * 64 + op + b"\x00" * 64)
+    (tmp_path / "tokenizer.json").write_text("{}")
+
+    class StubSession:
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+        def get_inputs(self):
+            return []
+
+    class StubTokenizer:
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+
+    if "onnxruntime" not in sys.modules:
+        try:
+            import onnxruntime  # noqa: F401
+        except ImportError:
+            monkeypatch.setitem(sys.modules, "onnxruntime", types.ModuleType("onnxruntime"))
+    monkeypatch.setattr(server, "_create_ort_session", lambda path, providers: StubSession())
+    monkeypatch.setattr(tokenizers.Tokenizer, "from_file", staticmethod(lambda path: StubTokenizer()))
+    monkeypatch.setattr(server._TokenCounter, "from_file", classmethod(lambda cls, path, window: None))
+
+    provider = getattr(server, provider_name)(str(tmp_path))
+    await provider.initialize()
+
+    assert provider._runner.per_text is quantized
+
+
+BGE_M3_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "data",
+    "models",
+    "bge-m3",
+)
+
+
+@pytest.mark.skipif(
+    not os.path.exists(os.path.join(BGE_M3_DIR, "model.onnx")) or importlib.util.find_spec("onnxruntime") is None,
+    reason="bge-m3 model assets or onnxruntime not installed (local-only test)",
+)
+async def test_bge_m3_int8_vectors_do_not_depend_on_the_batch(monkeypatch):
+    """The int8 graph quantizes activations per run, so this is where batching used to leak.
+
+    Every text must come back bit-equal to its alone vector whether its request
+    was merged with others or sent beside other texts in one call.
+    """
+    monkeypatch.setenv("ONNX_EP_PREFERENCE", "CPUExecutionProvider")
+    from cembedding.server import OnnxBgeM3Provider
+
+    texts = [
+        "how large is the recall window?",
+        "what did we decide about the deployment schedule last week?",
+        "a medium document " + "with some repeated content " * 20,
+        "a short text",
+    ]
+
+    provider = OnnxBgeM3Provider(BGE_M3_DIR)
+    await provider.initialize()
+    try:
+        assert provider._runner.per_text is True
+        alone = [(await _within(provider.embed([t]), 60))[0] for t in texts]
+        together = await _within(provider.embed(texts), 60)
+        coalesced = await _within(asyncio.gather(*(asyncio.create_task(provider.embed([t])) for t in texts)), 120)
+    finally:
+        await provider.shutdown()
+
+    np.testing.assert_array_equal(np.array(alone), np.array(together))
+    np.testing.assert_array_equal(np.array(alone), np.array([rows[0] for rows in coalesced]))
