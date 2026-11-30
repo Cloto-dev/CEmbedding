@@ -250,6 +250,8 @@ async def test_each_local_provider_counts_against_the_window_it_truncates_to(
     session = type("Session", (), {"get_providers": lambda self: ["CPUExecutionProvider"]})()
     monkeypatch.setattr(server, "_create_ort_session", lambda *a, **k: session)
     monkeypatch.setattr(server.os.path, "exists", lambda _p: True)
+    # No graph file exists here, so the graph is not read for its quantization.
+    monkeypatch.setattr(server, "_graph_quantizes_activations", lambda _p: False)
     monkeypatch.setattr(Tokenizer, "from_file", staticmethod(lambda _p: _toy_tokenizer()))
     provider = cls(str(tmp_path))
     await provider.initialize()
