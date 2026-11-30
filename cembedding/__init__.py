@@ -1,3 +1,3 @@
 """CEmbedding — local-first embedding server (the reference /embed server for CPersona)."""
 
-__version__ = "0.9.1"
+__version__ = "0.9.2"
