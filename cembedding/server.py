@@ -147,6 +147,10 @@ _MODEL_DIRS = {
     "onnx_miniml": "data/models/all-MiniLM-L6-v2",
     "onnx_jina_v5_nano": "data/models/jina-embeddings-v5-text-nano",
     "onnx_bge_m3": "data/models/bge-m3",
+    # auto_bge_m3 falls back to the ONNX bge-m3 provider off Apple Silicon, so it
+    # needs the ONNX directory; without an entry it would get the MiniLM default
+    # and load a 384-dimension model while reporting bge-m3.
+    "auto_bge_m3": "data/models/bge-m3",
     "mlx_bge_m3": "data/models/bge-m3-mlx",
 }
 _default_model_dir = _MODEL_DIRS.get(EMBEDDING_PROVIDER, "data/models/all-MiniLM-L6-v2")
