@@ -90,7 +90,7 @@
     {
       "name": "ONNX_EP_PREFERENCE",
       "default": "",
-      "description": "ONNX execution providers, comma-separated. Empty = auto (CoreML on macOS, DirectML on Windows, else CPU; CPU always ensured)."
+      "description": "ONNX execution providers, comma-separated. Empty = auto (DirectML on Windows, CUDA or ROCm when that onnxruntime build is installed, else CPU; CPU always ensured). CoreML is never picked automatically; set CoreMLExecutionProvider to use it on macOS."
     },
     {
       "name": "ONNX_MAX_SEQ_LEN",
