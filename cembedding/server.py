@@ -166,11 +166,17 @@ def _select_ort_providers() -> list:
     """Select ONNX Runtime execution providers with cross-platform fallback.
 
     Priority when ONNX_EP_PREFERENCE is empty (auto-detect):
-      1. CoreMLExecutionProvider (macOS — standard onnxruntime)
-      2. DmlExecutionProvider   (Windows — standard onnxruntime)
-      3. CUDAExecutionProvider  (Linux/Windows NVIDIA — requires onnxruntime-gpu)
-      4. ROCmExecutionProvider  (Linux AMD — requires onnxruntime ROCm build)
-      5. CPUExecutionProvider   (always appended as terminal fallback)
+      1. DmlExecutionProvider   (Windows — standard onnxruntime)
+      2. CUDAExecutionProvider  (Linux/Windows NVIDIA — requires onnxruntime-gpu)
+      3. ROCmExecutionProvider  (Linux AMD — requires onnxruntime ROCm build)
+      4. CPUExecutionProvider   (always appended as terminal fallback)
+
+    CoreMLExecutionProvider is never auto-detected, so macOS runs on CPU unless
+    ONNX_EP_PREFERENCE names CoreML. On models whose input dimensions are not
+    fixed, CoreML can initialize successfully and then hang inside a run. Every
+    provider serializes embed() behind one lock, so a single hung run stalls
+    every request queued behind it, and _create_ort_session() only falls back
+    on errors raised at initialization, so nothing recovers from the hang.
 
     When ONNX_EP_PREFERENCE is set, use the comma-separated list but always
     filter against get_available_providers() and always ensure CPUExecutionProvider
@@ -193,8 +199,8 @@ def _select_ort_providers() -> list:
         providers = [p for p in requested if p in available]
     else:
         providers = []
+        # CoreML is opt-in only (see the docstring).
         for candidate in (
-            "CoreMLExecutionProvider",  # macOS
             "DmlExecutionProvider",  # Windows (DirectML)
             "CUDAExecutionProvider",  # Linux/Windows NVIDIA (onnxruntime-gpu)
             "ROCmExecutionProvider",  # Linux AMD (onnxruntime ROCm)
@@ -836,6 +842,10 @@ def _create_ort_session(model_path: str, providers: list):
     Stage 1: CoreML with MLProgram + dynamic shapes (ort 1.18+).
     Stage 2: CoreML without provider_options (ort version mismatch tolerance).
     Stage 3: CPU only (guaranteed fallback).
+
+    CoreML only reaches this function when ONNX_EP_PREFERENCE names it. The
+    stages catch errors raised while the session is built, not a run that
+    hangs afterwards.
     """
     import onnxruntime as ort
 
