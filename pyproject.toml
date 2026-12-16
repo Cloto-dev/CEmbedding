@@ -28,7 +28,11 @@ classifiers = [
     "Topic :: Text Processing :: Linguistic",
 ]
 dependencies = [
-    "mcp>=1.0.0,<1.27.0",
+    # 1.30.0 is the first 1.x release carrying the SDK's fixes for its published
+    # advisories on the HTTP transports this server can run (unbounded request
+    # bodies, sessions that were never reclaimed, and more). The ceiling stays
+    # below 2.0, the next major, which the vendored helpers are not written for.
+    "mcp>=1.30.0,<2",
     "httpx>=0.27.0",
     "aiohttp>=3.9.0",
     "numpy>=1.24.0",
