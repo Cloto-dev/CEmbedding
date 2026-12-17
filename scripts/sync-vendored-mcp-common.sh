@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Copy the shared MCP helpers this server uses from a CPersona checkout.
 #
-# cembedding/_vendored_mcp_common/ holds the two modules of CPersona's shared
-# helpers that this server imports (mcp_utils.py and validation.py). They are
+# cembedding/_vendored_mcp_common/ holds the modules of CPersona's shared helpers
+# that this server uses: the MCP tool registry and argument validators
+# (mcp_utils.py, validation.py), and the parts of a local service that one user
+# shares (fileperms.py, listen.py, resident.py, service_proof.py). They are
 # maintained in the CPersona repository, in cpersona/_vendored_mcp_common/, and
 # copied here unchanged except for the package path in their imports. Fixes go to
 # CPersona first; run this script afterwards to bring them over.
@@ -23,7 +25,7 @@ fi
 cpersona="${1:-../cpersona}"
 src="$cpersona/cpersona/_vendored_mcp_common"
 dst="$(cd "$(dirname "$0")/.." && pwd)/cembedding/_vendored_mcp_common"
-files=(mcp_utils.py validation.py)
+files=(fileperms.py listen.py mcp_utils.py resident.py service_proof.py validation.py)
 
 rewrite() {
   sed 's/cpersona\._vendored_mcp_common/cembedding._vendored_mcp_common/g' "$src/$1"

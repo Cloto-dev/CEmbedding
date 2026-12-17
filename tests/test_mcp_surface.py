@@ -6,6 +6,8 @@ go through the MCP SDK's client session, as a client would, so a copy that chang
 the tool list, the arguments a tool declares, or the shape of an answer fails here.
 """
 
+import ast
+import importlib
 import json
 import os
 import shutil
@@ -21,7 +23,7 @@ from cembedding._vendored_mcp_common.mcp_utils import ToolRegistry
 
 ROOT = Path(__file__).resolve().parent.parent
 SYNC = ROOT / "scripts" / "sync-vendored-mcp-common.sh"
-COPIED = ("mcp_utils.py", "validation.py")
+COPIED = ("fileperms.py", "listen.py", "mcp_utils.py", "resident.py", "service_proof.py", "validation.py")
 
 
 async def _call(registry, name, arguments):
@@ -138,9 +140,7 @@ def test_the_script_copies_and_rewrites_the_package_path(tmp_path):
 
     before = _run(script, "--check", cpersona)
     assert before.returncode == 1
-    assert sorted(before.stdout.split()) == sorted(
-        ["differs", "from", "CPersona:", "mcp_utils.py", "differs", "from", "CPersona:", "validation.py"]
-    )
+    assert sorted(before.stdout.splitlines()) == [f"differs from CPersona: {name}" for name in sorted(COPIED)]
 
     done = _run(script, cpersona)
     assert done.returncode == 0, done.stderr
@@ -179,8 +179,48 @@ def test_the_script_refuses_a_copy_that_imports_from_cpersona(line, tmp_path):
     assert not list((repo / "cembedding" / "_vendored_mcp_common").iterdir())
 
 
+def _cpersona_imports(source):
+    """The imports of the cpersona package in ``source``, wherever they are."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        names = [a.name for a in node.names] if isinstance(node, ast.Import) else []
+        if isinstance(node, ast.ImportFrom) and node.level == 0:
+            names = [node.module or ""]
+        found += [n for n in names if n == "cpersona" or n.startswith("cpersona.")]
+    return found
+
+
 def test_the_package_imports_nothing_from_cpersona():
+    # This server does not install the cpersona package. The copies still name it
+    # in text: paths in their docstrings, and the labels the proof derives its key
+    # with, which must match the ones a CPersona client uses.
     for name in COPIED:
         text = (ROOT / "cembedding" / "_vendored_mcp_common" / name).read_text(encoding="utf-8")
-        assert "cpersona" not in text.replace("CPersona", "")
+        assert _cpersona_imports(text) == [], name
+        importlib.import_module(f"cembedding._vendored_mcp_common.{name[:-3]}")
     assert "cpersona" not in sys.modules
+    # An import inside a function is found too, though importing the module would
+    # not run it.
+    assert _cpersona_imports("def f():\n    from cpersona.config import DB_PATH\n") == ["cpersona.config"]
+    assert _cpersona_imports("import json, cpersona\n") == ["cpersona"]
+    # A relative import names a module of this package, not the cpersona package.
+    assert _cpersona_imports("from . import x\nfrom .cpersona import y\nimport cpersonality\n") == []
+
+
+def test_the_copied_service_parts_work_under_this_package(tmp_path):
+    # The record a service writes is found, used and withdrawn through the copies,
+    # with the owner-only file helpers they import by this package's path.
+    from cembedding._vendored_mcp_common import listen, resident
+
+    path = str(tmp_path / "services" / "embedding.json")
+    with resident.start_lock(str(tmp_path / "services" / "embedding.lock"), 5.0):
+        socks, _ = listen.loopback()
+        try:
+            port = socks[0].getsockname()[1]
+            resident.write_record(path, {"port": port, "pid": os.getpid(), "token": "t"})
+            assert resident.load_record(path)["port"] == port
+        finally:
+            for sock in socks:
+                sock.close()
+    resident.withdraw_record(path, "t")
+    assert resident.load_record(path) is None
