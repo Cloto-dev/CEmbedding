@@ -26,8 +26,8 @@ It never downloads a model: one that is not on disk stops it from starting, as
 fetching a model is for the user to agree to, not something a started process
 does on its own.
 
-It stops once no request has used it for :data:`IDLE_SECS`, or on SIGTERM or
-SIGINT. It stops under the start lock, so that no client finds it between the
+It stops once no request has used it for :data:`IDLE_SECS` while the machine
+was awake, or on SIGTERM or SIGINT. It stops under the start lock, so that no client finds it between the
 moment it decides to stop and the moment its record is gone: it answers new
 requests 503, closes its listeners, removes its record and lets go of the
 liveness lock, and only then lets clients look again.
@@ -82,16 +82,35 @@ def alive_path() -> str:
 
 
 class State:
-    """Whether the service is stopping, and when a request last used it."""
+    """Whether the service is stopping, when a request last used it, and how long
+    it has been unused."""
 
-    def __init__(self) -> None:
+    def __init__(self, now: float | None = None) -> None:
         self.stopping = False
         self.in_flight = 0
-        self.last = time.monotonic()
+        self.last = time.monotonic() if now is None else now
+        self._idle = 0.0
+        self._looked = self.last
 
-    def idle_for(self) -> float:
-        """Seconds since a request last used the service; 0 while one is running."""
-        return 0.0 if self.in_flight else time.monotonic() - self.last
+    def idle_for(self, now: float, longest_step: float) -> float:
+        """Seconds the machine has been awake with the service unused, as of ``now``.
+
+        The idle watch asks at each look. The time since its previous look counts
+        for at most ``longest_step``: a longer step means the machine slept between
+        the two looks, and a sleeping machine is not one on which the service went
+        unused. Windows' monotonic clock runs on through sleep while macOS's and
+        Linux's stop, so without the cap the service would stop on waking on
+        Windows only, and the first request after it would wait for the model.
+        """
+        if self.in_flight:
+            self._idle = 0.0
+        elif self.last > self._looked:
+            # A request ended since the previous look: unused from its end.
+            self._idle = min(now - self.last, longest_step)
+        else:
+            self._idle += min(now - self._looked, longest_step)
+        self._looked = now
+        return self._idle
 
 
 def _refused(status: int, message: str) -> web.Response:
@@ -146,9 +165,10 @@ def build_app(token: str, port: int, state: State) -> web.Application:
 
 async def _idle_watch(state: State, stop: asyncio.Event) -> None:
     """Set ``stop`` once nothing has used the service for :data:`IDLE_SECS`."""
+    every = min(IDLE_CHECK_SECS, IDLE_SECS)
     while True:
-        await asyncio.sleep(min(IDLE_CHECK_SECS, IDLE_SECS))
-        if state.idle_for() >= IDLE_SECS:
+        await asyncio.sleep(every)
+        if state.idle_for(time.monotonic(), 2 * every) >= IDLE_SECS:
             logger.info("CEmbedding service unused for %.0f minute(s); stopping", IDLE_SECS / 60)
             stop.set()
             return
