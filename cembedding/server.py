@@ -154,6 +154,20 @@ _MODEL_DIRS = {
     "mlx_bge_m3": "data/models/bge-m3-mlx",
 }
 _default_model_dir = _MODEL_DIRS.get(EMBEDDING_PROVIDER, "data/models/all-MiniLM-L6-v2")
+
+#: Whether a provider whose model is not on disk may fetch it. The local service
+#: (cembedding/service.py) turns this off: it is started by clients, and fetching
+#: a model is for the user to agree to, not something a started process does.
+MODEL_DOWNLOAD_ALLOWED = True
+
+
+def _no_download(what: str, path: str, command: str) -> FileNotFoundError:
+    """The error a provider raises for a missing model it may not fetch."""
+    return FileNotFoundError(
+        f"{what} not found at {path}, and the local service does not download models. Download with: {command}"
+    )
+
+
 ONNX_MODEL_DIR = os.environ.get("ONNX_MODEL_DIR", "")
 if not ONNX_MODEL_DIR:
     if _project_dir and not os.path.isabs(_default_model_dir):
@@ -703,6 +717,8 @@ class OnnxMiniLMProvider(EmbeddingProvider):
 
         # Auto-download model if missing
         if not os.path.exists(model_path) or not os.path.exists(tokenizer_path):
+            if not MODEL_DOWNLOAD_ALLOWED:
+                raise _no_download("ONNX model", self._model_dir, "python -m cembedding.download_model")
             logger.info("ONNX model not found, downloading automatically...")
             try:
                 from cembedding.download_model import download
@@ -898,6 +914,9 @@ class MlxBgeM3Provider(EmbeddingProvider):
         self._runner = _BatchRunner(self._embed_sync, EMBEDDING_MAX_BATCH)
 
     async def initialize(self) -> None:
+        if not MODEL_DOWNLOAD_ALLOWED and not os.path.isdir(self._model_path):
+            # A repository name, which the loader would fetch from the Hub.
+            raise _no_download("MLX model", self._model_path, "set MLX_MODEL_DIR to a downloaded model directory")
         try:
             from mlx_embeddings.utils import load as mlx_load
         except ImportError:
@@ -985,6 +1004,10 @@ class OnnxBgeM3Provider(EmbeddingProvider):
         tokenizer_path = os.path.join(model_dir_abs, "tokenizer.json")
 
         if not os.path.exists(model_path) or not os.path.exists(tokenizer_path):
+            if not MODEL_DOWNLOAD_ALLOWED:
+                raise _no_download(
+                    "BGE-M3 ONNX model", model_dir_abs, "python -m cembedding.download_model --model bge-m3"
+                )
             logger.info("BGE-M3 ONNX model not found, downloading...")
             try:
                 from cembedding.download_model import download_bge_m3
@@ -1096,6 +1119,12 @@ class OnnxJinaV5NanoProvider(EmbeddingProvider):
 
         # Auto-download the selected precision if missing
         if not os.path.exists(model_path) or not os.path.exists(tokenizer_path):
+            if not MODEL_DOWNLOAD_ALLOWED:
+                raise _no_download(
+                    f"Jina-v5-nano ONNX model ({EMBEDDING_MODEL_VARIANT})",
+                    self._model_dir,
+                    f"python -m cembedding.download_model --model jina-v5-nano --variant {EMBEDDING_MODEL_VARIANT}",
+                )
             logger.info("Jina-v5-nano ONNX model (%s) not found, downloading...", EMBEDDING_MODEL_VARIANT)
             try:
                 from cembedding.download_model import download_jina_v5_nano

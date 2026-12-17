@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+import types
 
 import httpx
 import pytest
@@ -126,6 +127,8 @@ def home(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "create_provider", lambda: provider)
     monkeypatch.setattr(service, "IDLE_SECS", 3600.0)
     monkeypatch.setattr(service, "IDLE_CHECK_SECS", 0.02)
+    # serve() turns downloading off for the rest of the process; put it back after.
+    monkeypatch.setattr(server, "MODEL_DOWNLOAD_ALLOWED", True)
     return provider
 
 
@@ -343,3 +346,70 @@ async def test_the_service_refuses_a_question_that_is_not_a_proof(home, monkeypa
     assert await ask(b"Content-Length: 32\r\n", nonce) == 200
     service.IDLE_SECS = 0.05
     await _stopped(task)
+
+
+# --- no download ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("model not found at /nowhere"), ImportError("no onnxruntime")])
+async def test_the_service_does_not_start_without_its_model(home, monkeypatch, caplog, error):
+    seen = []
+
+    async def missing():
+        seen.append(server.MODEL_DOWNLOAD_ALLOWED)
+        raise error
+
+    monkeypatch.setattr(home, "initialize", missing)
+    with pytest.raises(SystemExit) as stopped:
+        await service.serve()
+    # Downloading was off before the provider looked for its model.
+    assert stopped.value.code == 1 and seen == [False]
+    assert resident.load_record(service.record_path()) is None
+    assert resident.liveness_held(service.alive_path()) is False
+    assert f"cannot start: {error}" in caplog.text
+
+
+ONNX_PROVIDERS = [
+    ("OnnxMiniLMProvider", "download"),
+    ("OnnxBgeM3Provider", "download_bge_m3"),
+    ("OnnxJinaV5NanoProvider", "download_jina_v5_nano"),
+]
+
+
+@pytest.mark.parametrize(("provider", "fetch"), ONNX_PROVIDERS)
+async def test_an_onnx_provider_fetches_a_missing_model_only_where_that_is_allowed(
+    provider, fetch, monkeypatch, tmp_path
+):
+    from cembedding import download_model
+
+    # The runtime is checked for before the model; it does not need to be real.
+    monkeypatch.setitem(sys.modules, "onnxruntime", types.ModuleType("onnxruntime"))
+    fetched = []
+    monkeypatch.setattr(download_model, fetch, lambda *args, **kwargs: fetched.append(args) or False)
+    assert server.MODEL_DOWNLOAD_ALLOWED is True  # outside the local service, a missing model is fetched
+    with pytest.raises(FileNotFoundError, match="Failed to download"):
+        await getattr(server, provider)(str(tmp_path)).initialize()
+    assert len(fetched) == 1
+    fetched.clear()
+    monkeypatch.setattr(server, "MODEL_DOWNLOAD_ALLOWED", False)
+    with pytest.raises(FileNotFoundError, match="does not download models") as refused:
+        await getattr(server, provider)(str(tmp_path)).initialize()
+    assert fetched == [] and str(tmp_path) in str(refused.value)
+
+
+async def test_the_mlx_provider_loads_only_a_directory_where_fetching_is_not_allowed(monkeypatch, tmp_path):
+    loaded = []
+    utils = types.ModuleType("mlx_embeddings.utils")
+    utils.load = lambda path: loaded.append(path) or (object(), object())
+    monkeypatch.setitem(sys.modules, "mlx_embeddings", types.ModuleType("mlx_embeddings"))
+    monkeypatch.setitem(sys.modules, "mlx_embeddings.utils", utils)
+    monkeypatch.setattr(server, "MODEL_DOWNLOAD_ALLOWED", False)
+    # A repository name is fetched from the Hub by the loader.
+    with pytest.raises(FileNotFoundError, match="does not download models"):
+        await server.MlxBgeM3Provider(server.MLX_BGE_M3_REPO).initialize()
+    assert loaded == []
+    await server.MlxBgeM3Provider(str(tmp_path)).initialize()
+    assert loaded == [str(tmp_path)]
+    monkeypatch.setattr(server, "MODEL_DOWNLOAD_ALLOWED", True)
+    await server.MlxBgeM3Provider(server.MLX_BGE_M3_REPO).initialize()
+    assert loaded[-1] == server.MLX_BGE_M3_REPO
