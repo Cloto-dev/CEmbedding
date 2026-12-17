@@ -22,6 +22,10 @@ name, or sent from a web page (one with an Origin header), is refused: a web
 page has no use for this service. ``EMBEDDING_HTTP_HOST``,
 ``EMBEDDING_HTTP_PORT`` and ``CEMBEDDING_AUTH_TOKEN`` do not apply.
 
+It never downloads a model: one that is not on disk stops it from starting, as
+fetching a model is for the user to agree to, not something a started process
+does on its own.
+
 It stops once no request has used it for :data:`IDLE_SECS`, or on SIGTERM or
 SIGINT. It stops under the start lock, so that no client finds it between the
 moment it decides to stop and the moment its record is gone: it answers new
@@ -184,8 +188,14 @@ async def serve() -> None:
         )
         raise SystemExit(1)
     liveness = _Liveness(fd)
+    server.MODEL_DOWNLOAD_ALLOWED = False
     try:
-        await server.open_backends()
+        try:
+            await server.open_backends()
+        except (FileNotFoundError, ImportError) as e:
+            # Logged where the client that started the service reads why it did not come up.
+            logger.error("The CEmbedding service cannot start: %s", e)
+            raise SystemExit(1) from None
         try:
             await _serve(liveness)
         finally:

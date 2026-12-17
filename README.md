@@ -286,6 +286,10 @@ pass. A request addressed to any other host name, or sent from a web page (one
 with an `Origin` header), is refused. `EMBEDDING_HTTP_HOST`,
 `EMBEDDING_HTTP_PORT` and `CEMBEDDING_AUTH_TOKEN` do not apply.
 
+It never downloads a model: if the provider's model is not on disk, it logs
+why and exits without serving. Download the model first
+(`python -m cembedding.download_model`).
+
 It stops once no request has used it for 30 minutes, or on `SIGTERM` or
 `SIGINT`, and removes its record as it does. A second process started while one
 runs exits without serving.
