@@ -79,13 +79,40 @@ async def test_a_stopping_service_answers_nothing_more():
     assert await _through_door(state, "POST", service_proof.PATH, _headers(token=None)) == 503
 
 
-async def test_a_running_request_is_use_until_it_ends():
-    state = service.State()
-    state.last = time.monotonic() - 100
+def test_only_time_awake_and_unused_counts_as_idle():
+    state = service.State(now=1000.0)
+    assert state.idle_for(1060.0, 120.0) == 60.0
+    assert state.idle_for(1120.0, 120.0) == 120.0
+    # A step longer than the watch ever takes is the machine asleep: it adds one step.
+    assert state.idle_for(1120.0 + 3600.0, 120.0) == 240.0
+    # A running request is use.
     state.in_flight = 1
-    assert state.idle_for() == 0.0
+    assert state.idle_for(4780.0, 120.0) == 0.0
     state.in_flight = 0
-    assert state.idle_for() >= 100
+    # One that ended since the last look counts from its end ...
+    state.last = 4790.0
+    assert state.idle_for(4800.0, 120.0) == 10.0
+    # ... and still for at most one step when the machine slept after it.
+    state.last = 4810.0
+    assert state.idle_for(4810.0 + 3600.0, 120.0) == 120.0
+
+
+async def test_the_idle_watch_does_not_count_the_machine_asleep(monkeypatch):
+    # Looks every 0.125 s; an hour passes between the second and third look.
+    monkeypatch.setattr(service, "IDLE_SECS", 0.625)
+    monkeypatch.setattr(service, "IDLE_CHECK_SECS", 0.125)
+    times = iter([0.125, 0.25, 3600.25, 3600.375, 3600.5])
+    looks = []
+
+    def monotonic():
+        looks.append(next(times))
+        return looks[-1]
+
+    monkeypatch.setattr(service, "time", types.SimpleNamespace(monotonic=monotonic))
+    stop = asyncio.Event()
+    await asyncio.wait_for(service._idle_watch(service.State(now=0.0), stop), 5)
+    # Unused 0.125, 0.25, then 0.5 across the sleep (one step of 0.25), then 0.625.
+    assert stop.is_set() and looks == [0.125, 0.25, 3600.25, 3600.375]
 
 
 # --- serving -------------------------------------------------------------------
