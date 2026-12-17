@@ -1,0 +1,258 @@
+"""Running as the local embedding service that one user's clients share.
+
+With ``EMBEDDING_TRANSPORT=resident`` this server runs as a local service: one
+process for the user, started by whichever client needs embeddings first and
+found by the others through files in ``~/.cembedding/``, a directory only this
+user can enter (the parts are in ``_vendored_mcp_common/``, shared with
+CPersona's local service):
+
+``service.json``   the record: the port, the process id, the token, and the
+                   versions a client checks before it uses the service
+                   (``proof``, ``api``, ``version``).
+``service.lock``   held while a client finds or starts the service, and by the
+                   service while it stops.
+``service.alive``  held by the service for as long as it runs.
+
+It serves the REST endpoints only, never MCP, on a port it binds itself on
+127.0.0.1 and ::1, and makes a token of its own at each start, written only in
+the record. Every request must carry that token, except the proof a client asks
+on each new connection before it sends the token (``POST /api/v1/proof``, see
+``_vendored_mcp_common/service_proof.py``). A request addressed to any other host
+name, or sent from a web page (one with an Origin header), is refused: a web
+page has no use for this service. ``EMBEDDING_HTTP_HOST``,
+``EMBEDDING_HTTP_PORT`` and ``CEMBEDDING_AUTH_TOKEN`` do not apply.
+
+It stops once no request has used it for :data:`IDLE_SECS`, or on SIGTERM or
+SIGINT. It stops under the start lock, so that no client finds it between the
+moment it decides to stop and the moment its record is gone: it answers new
+requests 503, closes its listeners, removes its record and lets go of the
+liveness lock, and only then lets clients look again.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import secrets
+import signal
+import time
+
+from aiohttp import web
+
+from cembedding import __version__, server
+from cembedding._vendored_mcp_common import listen, resident, service_proof
+from cembedding.auth import extract_bearer, token_matches
+
+logger = logging.getLogger(__name__)
+
+#: Where the service's files are: one service for the user, whatever its clients.
+DEFAULT_DIR = "~/.cembedding"
+#: The REST contract the service keeps, which a client checks in the record.
+API_VERSION = 1
+#: How long nothing may use the service before it stops, and how often it looks.
+IDLE_SECS = 30 * 60.0
+IDLE_CHECK_SECS = 60.0
+#: How long it waits for the start lock as it stops, before it stops anyway.
+STOP_LOCK_WAIT_SECS = 120.0
+
+#: Settings of the other transports that do not apply here.
+_NOT_APPLIED = ("EMBEDDING_HTTP_HOST", "EMBEDDING_HTTP_PORT", "CEMBEDDING_AUTH_TOKEN")
+
+
+def service_dir() -> str:
+    return os.path.expanduser(DEFAULT_DIR)
+
+
+def record_path() -> str:
+    return os.path.join(service_dir(), "service.json")
+
+
+def start_lock_path() -> str:
+    return os.path.join(service_dir(), "service.lock")
+
+
+def alive_path() -> str:
+    return os.path.join(service_dir(), "service.alive")
+
+
+class State:
+    """Whether the service is stopping, and when a request last used it."""
+
+    def __init__(self) -> None:
+        self.stopping = False
+        self.in_flight = 0
+        self.last = time.monotonic()
+
+    def idle_for(self) -> float:
+        """Seconds since a request last used the service; 0 while one is running."""
+        return 0.0 if self.in_flight else time.monotonic() - self.last
+
+
+def _refused(status: int, message: str) -> web.Response:
+    return web.json_response({"error": message}, status=status)
+
+
+def door(token: str, port: int, state: State):
+    """The middleware every request passes before it reaches a route."""
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+
+    @web.middleware
+    async def middleware(request: web.Request, handler):
+        if request.headers.get("Host", "").lower() not in hosts:
+            # A name that resolves here but is not this service's is how a web page
+            # on another site would reach a loopback port (DNS rebinding).
+            return _refused(421, "This service answers only requests addressed to its own loopback address.")
+        if "Origin" in request.headers:
+            return _refused(403, "This service does not answer web pages.")
+        if state.stopping:
+            return web.json_response({"service": "cembedding", "stopping": True}, status=503)
+        if request.path == service_proof.PATH:
+            # Asked without the token: it is how a client tells this service from
+            # another program on its port before it sends the token. It is not use.
+            return await handler(request)
+        if not token_matches(extract_bearer(request.headers.get("Authorization", "")), token):
+            return web.json_response({"error": "unauthorized"}, status=401, headers={"WWW-Authenticate": "Bearer"})
+        state.in_flight += 1
+        try:
+            return await handler(request)
+        finally:
+            state.in_flight -= 1
+            state.last = time.monotonic()
+
+    return middleware
+
+
+def build_app(token: str, port: int, state: State) -> web.Application:
+    """The service's application: the proof and the REST endpoints behind :func:`door`."""
+
+    async def prove(request: web.Request) -> web.Response:
+        try:
+            nonce = await service_proof.read_nonce(request.headers.get("Content-Length"), request.read)
+        except service_proof.Refused as e:
+            return _refused(e.status, e.message)
+        return web.Response(text=service_proof.answer(token, nonce, port))
+
+    app = web.Application(middlewares=[door(token, port, state)])
+    app.router.add_post(service_proof.PATH, prove)
+    server.add_rest_routes(app)
+    return app
+
+
+async def _idle_watch(state: State, stop: asyncio.Event) -> None:
+    """Set ``stop`` once nothing has used the service for :data:`IDLE_SECS`."""
+    while True:
+        await asyncio.sleep(min(IDLE_CHECK_SECS, IDLE_SECS))
+        if state.idle_for() >= IDLE_SECS:
+            logger.info("CEmbedding service unused for %.0f minute(s); stopping", IDLE_SECS / 60)
+            stop.set()
+            return
+
+
+def _stop_on_signals(stop: asyncio.Event) -> None:
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        # Windows has no signal handlers on the event loop; there an interrupt
+        # cancels serve(), which still stops in order.
+        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+            loop.add_signal_handler(sig, stop.set)
+
+
+class _Liveness:
+    """The service's hold on the liveness lock, let go of once."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd: int | None = fd
+
+    def release(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+async def serve() -> None:
+    """Run the local service until it is unused for :data:`IDLE_SECS` or signalled."""
+    for name in _NOT_APPLIED:
+        if os.environ.get(name):
+            logger.warning("%s does not apply to the local service and is ignored", name)
+    fd = resident.hold_liveness(alive_path())
+    if fd is None:
+        logger.error(
+            "Another CEmbedding service is running for this user (it holds %s); this one exits without serving",
+            alive_path(),
+        )
+        raise SystemExit(1)
+    liveness = _Liveness(fd)
+    try:
+        await server.open_backends()
+        try:
+            await _serve(liveness)
+        finally:
+            await server.close_backends()
+    finally:
+        liveness.release()
+
+
+async def _serve(liveness: _Liveness) -> None:
+    state = State()
+    stop = asyncio.Event()
+    socks, _ = listen.loopback()
+    port = socks[0].getsockname()[1]
+    token = secrets.token_urlsafe(32)
+    runner = web.AppRunner(build_app(token, port, state), access_log=None)
+    await runner.setup()
+    recorded = False
+    try:
+        for sock in socks:
+            await web.SockSite(runner, sock).start()
+        resident.write_record(
+            record_path(),
+            {
+                "port": port,
+                "pid": os.getpid(),
+                "token": token,
+                "proof": service_proof.VERSION,
+                "api": API_VERSION,
+                "version": __version__,
+            },
+        )
+        recorded = True
+        logger.info("CEmbedding service ready on 127.0.0.1:%d (pid %d)", port, os.getpid())
+        _stop_on_signals(stop)
+        watch = asyncio.create_task(_idle_watch(state, stop))
+        try:
+            await stop.wait()
+        finally:
+            watch.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watch
+    finally:
+        await _end(runner, state, token if recorded else None, liveness)
+        for sock in socks:
+            sock.close()
+
+
+async def _end(runner: web.AppRunner, state: State, token: str | None, liveness: _Liveness) -> None:
+    """Stop under the start lock: answer 503, close the listeners, remove the record
+    and let go of the liveness lock, so that a client that looks next starts a new
+    service rather than finding this one on its way out."""
+    lock = resident.start_lock(start_lock_path(), STOP_LOCK_WAIT_SECS)
+    try:
+        await asyncio.to_thread(lock.__enter__)
+        held = True
+    except OSError as e:
+        logger.warning("the start lock was not taken (%s); stopping without it", e)
+        held = False
+    try:
+        state.stopping = True
+        await runner.cleanup()
+        if token is not None:
+            try:
+                resident.withdraw_record(record_path(), token)
+            except (resident.UnusableRecord, OSError) as e:
+                logger.warning("the service record %s was not removed: %s", record_path(), e)
+        liveness.release()
+    finally:
+        if held:
+            lock.__exit__(None, None, None)

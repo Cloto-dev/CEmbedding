@@ -1,0 +1,345 @@
+"""The local embedding service (cembedding/service.py): its door, how it records
+itself and how it stops, driven in this process with a provider that has no model,
+and once as a real process."""
+
+import asyncio
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import httpx
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import make_mocked_request
+
+from cembedding import __version__, server, service
+from cembedding._vendored_mcp_common import fileperms, resident, service_proof
+
+PORT = 4321
+TOKEN = "the-token"
+
+
+# --- the door ------------------------------------------------------------------
+
+
+async def _through_door(state, method="GET", path="/capabilities", headers=None):
+    """The status the door answers, or 200 when it lets the request through."""
+    request = make_mocked_request(method, path, headers=headers or {})
+
+    async def handler(_request):
+        return web.json_response({"ok": True})
+
+    return (await service.door(TOKEN, PORT, state)(request, handler)).status
+
+
+def _headers(host=f"127.0.0.1:{PORT}", token=TOKEN, **extra):
+    headers = {"Host": host, **extra}
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+@pytest.mark.parametrize("host", [f"127.0.0.1:{PORT}", f"localhost:{PORT}", f"[::1]:{PORT}", f"LOCALHOST:{PORT}"])
+async def test_the_door_lets_in_a_request_to_its_own_address_with_its_token(host):
+    assert await _through_door(service.State(), headers=_headers(host=host)) == 200
+
+
+@pytest.mark.parametrize(
+    "host", [f"127.0.0.1:{PORT + 1}", f"evil.example:{PORT}", "127.0.0.1", f"127.0.0.2:{PORT}", ""]
+)
+async def test_the_door_refuses_a_request_addressed_elsewhere(host):
+    assert await _through_door(service.State(), headers=_headers(host=host)) == 421
+
+
+async def test_the_door_refuses_a_web_page_even_with_the_token():
+    assert await _through_door(service.State(), headers=_headers(Origin=f"http://127.0.0.1:{PORT}")) == 403
+
+
+@pytest.mark.parametrize("token", [None, "", "wrong", TOKEN + "x"])
+async def test_the_door_refuses_a_request_without_the_token(token):
+    assert await _through_door(service.State(), headers=_headers(token=token)) == 401
+
+
+async def test_the_proof_is_asked_without_the_token_and_is_not_use():
+    state = service.State()
+    state.last = before = time.monotonic() - 100
+    assert await _through_door(state, "POST", service_proof.PATH, _headers(token=None)) == 200
+    assert state.last == before
+    assert await _through_door(state, headers=_headers()) == 200
+    assert state.last > before and state.in_flight == 0
+
+
+async def test_a_stopping_service_answers_nothing_more():
+    state = service.State()
+    state.stopping = True
+    assert await _through_door(state, headers=_headers()) == 503
+    assert await _through_door(state, "POST", service_proof.PATH, _headers(token=None)) == 503
+
+
+async def test_a_running_request_is_use_until_it_ends():
+    state = service.State()
+    state.last = time.monotonic() - 100
+    state.in_flight = 1
+    assert state.idle_for() == 0.0
+    state.in_flight = 0
+    assert state.idle_for() >= 100
+
+
+# --- serving -------------------------------------------------------------------
+
+
+class FakeProvider:
+    """A provider with no model behind it."""
+
+    def __init__(self):
+        self.closed = False
+
+    async def initialize(self):
+        pass
+
+    async def shutdown(self):
+        self.closed = True
+
+    async def embed(self, texts):
+        return [[float(len(t)), 1.0] for t in texts]
+
+    def dimensions(self):
+        return 2
+
+    def identity(self):
+        return {"model": "fake", "dimensions": 2}
+
+    def identity_files(self):
+        return {}
+
+    token_counter = server.EmbeddingProvider.token_counter
+
+
+@pytest.fixture
+def home(monkeypatch, tmp_path):
+    """The service's files in a directory of this test's, and a provider with no model."""
+    monkeypatch.setattr(service, "DEFAULT_DIR", str(tmp_path / "cembedding"))
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_ENABLED", False)
+    provider = FakeProvider()
+    monkeypatch.setattr(server, "create_provider", lambda: provider)
+    monkeypatch.setattr(service, "IDLE_SECS", 3600.0)
+    monkeypatch.setattr(service, "IDLE_CHECK_SECS", 0.02)
+    return provider
+
+
+async def _record(task, within=5.0):
+    """The record of the service ``task`` runs, once it is written."""
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        assert not task.done(), task.exception() if task.done() else None
+        info = resident.load_record(service.record_path())
+        if info is not None:
+            return info
+        await asyncio.sleep(0.02)
+    raise AssertionError("the service did not record itself")
+
+
+async def _stopped(task, within=5.0):
+    await asyncio.wait_for(task, within)
+
+
+async def test_the_service_records_itself_and_answers_on_proven_connections(home):
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    assert info["pid"] == os.getpid() and info["api"] == service.API_VERSION
+    assert info["proof"] == service_proof.VERSION and info["version"] == __version__
+    assert len(info["token"]) >= 32
+    assert resident.liveness_held(service.alive_path()) is True
+    base = f"http://127.0.0.1:{info['port']}"
+    async with httpx.AsyncClient(transport=service_proof.AsyncProvingTransport(info["token"]), trust_env=False) as c:
+        auth = {"Authorization": f"Bearer {info['token']}"}
+        caps = await c.get(f"{base}/capabilities", headers=auth)
+        assert caps.status_code == 200 and caps.json()["identity"]["model"] == "fake"
+        embedded = await c.post(f"{base}/embed", json={"texts": ["ab", "abc"]}, headers=auth)
+        assert embedded.status_code == 200 and embedded.json()["embeddings"] == [[2.0, 1.0], [3.0, 1.0]]
+        assert (await c.get(f"{base}/capabilities")).status_code == 401
+    # A second service for the same user does not start while this one runs.
+    with pytest.raises(SystemExit):
+        await service.serve()
+    assert resident.load_record(service.record_path()) == info
+    service.IDLE_SECS = 0.05
+    await _stopped(task)
+    assert resident.load_record(service.record_path()) is None
+    assert resident.liveness_held(service.alive_path()) is False
+    assert home.closed
+
+
+async def test_the_service_stops_on_a_signal(home):
+    task = asyncio.create_task(service.serve())
+    await _record(task)
+    os.kill(os.getpid(), signal.SIGTERM)
+    await _stopped(task)
+    assert resident.load_record(service.record_path()) is None
+
+
+async def test_the_service_stops_under_the_start_lock(home):
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    # A client that is finding or starting the service holds the start lock: the
+    # service does not remove its record or let go of its liveness until it is done.
+    fd = fileperms.open_lock(service.start_lock_path())
+    try:
+        fileperms.lock_file(fd)
+        service.IDLE_SECS = 0.05
+        await asyncio.sleep(0.5)
+        assert not task.done()
+        assert resident.load_record(service.record_path()) == info
+        fileperms.unlock_file(fd)
+    finally:
+        os.close(fd)
+    await _stopped(task)
+    assert resident.load_record(service.record_path()) is None
+
+
+# --- a real process ------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.name == "nt", reason="signals a POSIX process")
+def test_a_started_process_serves_and_stops_on_sigterm(tmp_path):
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "EMBEDDING_TRANSPORT": "resident",
+        "EMBEDDING_PROVIDER": "api_openai",
+        "EMBEDDING_API_KEY": "unused",
+        "EMBEDDING_INDEX_ENABLED": "false",
+    }
+    record = tmp_path / ".cembedding" / "service.json"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "cembedding"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while (info := resident.load_record(str(record))) is None:
+            assert proc.poll() is None, proc.stderr.read().decode()
+            assert time.monotonic() < deadline, "the process did not record itself"
+            time.sleep(0.05)
+        assert info["pid"] == proc.pid
+        answer = service_proof.request("GET", f"http://127.0.0.1:{info['port']}/capabilities", info["token"])
+        assert answer.status_code == 200 and answer.json()["identity"]["provider"] == "api_openai"
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=15) == 0, proc.stderr.read().decode()
+        assert resident.load_record(str(record)) is None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+# --- the order it stops in, and what does not apply -----------------------------
+
+
+async def test_the_service_stops_in_order(monkeypatch, tmp_path):
+    # Under the start lock: 503 before the listeners close, the record gone before
+    # the liveness lock is let go of, and both before a client may look again.
+    monkeypatch.setattr(service, "DEFAULT_DIR", str(tmp_path))
+    events = []
+    state = service.State()
+
+    class Lock:
+        def __enter__(self):
+            events.append("lock")
+
+        def __exit__(self, *exc):
+            events.append("unlock")
+
+    class Runner:
+        async def cleanup(self):
+            events.append(f"cleanup stopping={state.stopping}")
+
+    class Liveness:
+        def release(self):
+            events.append("release")
+
+    monkeypatch.setattr(resident, "start_lock", lambda path, wait: Lock())
+    monkeypatch.setattr(resident, "withdraw_record", lambda path, token: events.append(f"withdraw {token}"))
+    await service._end(Runner(), state, "t", Liveness())
+    assert events == ["lock", "cleanup stopping=True", "withdraw t", "release", "unlock"]
+    # A service that never recorded itself has no record to remove.
+    events.clear()
+    state = service.State()
+    await service._end(Runner(), state, None, Liveness())
+    assert events == ["lock", "cleanup stopping=True", "release", "unlock"]
+
+
+async def test_the_http_token_setting_does_not_open_the_service(home, monkeypatch, caplog):
+    monkeypatch.setenv("CEMBEDDING_AUTH_TOKEN", "from-the-environment")
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    base = f"http://127.0.0.1:{info['port']}"
+    async with httpx.AsyncClient(transport=service_proof.AsyncProvingTransport(info["token"]), trust_env=False) as c:
+        refused = await c.get(f"{base}/capabilities", headers={"Authorization": "Bearer from-the-environment"})
+        assert refused.status_code == 401
+    assert "CEMBEDDING_AUTH_TOKEN does not apply" in caplog.text
+    service.IDLE_SECS = 0.05
+    await _stopped(task)
+
+
+async def test_the_index_is_opened_only_when_enabled_and_closed_with_the_provider(monkeypatch, tmp_path):
+    provider = FakeProvider()
+    monkeypatch.setattr(server, "create_provider", lambda: provider)
+    monkeypatch.setattr(server, "_vector_index", None)
+    monkeypatch.setattr(server, "_provider", None)
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_ENABLED", False)
+    await server.open_backends()
+    assert server._provider is provider and server._vector_index is None
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_ENABLED", True)
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_DB_PATH", str(tmp_path / "index.db"))
+    await server.open_backends()
+    index = server._vector_index
+    assert index is not None and (tmp_path / "index.db").exists()
+    closed = []
+    shutdown = index.shutdown
+
+    async def recorded_shutdown():
+        closed.append("index")
+        await shutdown()
+
+    monkeypatch.setattr(index, "shutdown", recorded_shutdown)
+    await server.close_backends()
+    assert closed == ["index"] and provider.closed
+
+
+async def test_only_the_proof_itself_is_served_without_the_token():
+    state = service.State()
+    for path in (f"{service_proof.PATH}/", f"{service_proof.PATH}x", f"/x{service_proof.PATH}", "/capabilities"):
+        assert await _through_door(state, "POST", path, _headers(token=None)) == 401, path
+
+
+async def test_the_service_refuses_a_question_that_is_not_a_proof(home, monkeypatch):
+    monkeypatch.setattr(service_proof, "BODY_WAIT_SECS", 0.1)
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    port = info["port"]
+
+    async def ask(head: bytes, body: bytes = b"") -> int:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(
+                b"POST "
+                + service_proof.PATH.encode()
+                + b" HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n" % port
+                + head
+                + b"\r\n"
+                + body
+            )
+            await writer.drain()
+            status = (await asyncio.wait_for(reader.readline(), 5.0)).split()[1]
+            return int(status)
+        finally:
+            writer.close()
+
+    # Another declared length is refused unread; a nonce held back is given up on.
+    assert await ask(b"Content-Length: 31\r\n", b"x" * 31) == 400
+    assert await ask(b"Content-Length: 32\r\n") == 408
+    nonce = os.urandom(service_proof.NONCE_BYTES)
+    assert await ask(b"Content-Length: 32\r\n", nonce) == 200
+    service.IDLE_SECS = 0.05
+    await _stopped(task)
