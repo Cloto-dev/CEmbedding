@@ -1,7 +1,10 @@
-"""Vendored subset of the MGP Python common layer.
+"""The shared MCP helpers this server uses, copied from CPersona.
 
-Ported from ``clotohub-servers/servers/common/`` so this server runs
-standalone without depending on that (now private) monorepo:
+These modules are maintained in the CPersona repository, in
+``cpersona/_vendored_mcp_common/``. ``scripts/sync-vendored-mcp-common.sh``
+copies them here and changes only the package path in their imports. Fix them
+in CPersona and copy them again instead of editing them here
+(``scripts/sync-vendored-mcp-common.sh --check`` reports a copy that differs):
 
 - :mod:`_vendored_mcp_common.validation` — graceful-degradation argument
   validators (``validate_bool`` / ``validate_str`` / ``validate_int`` /
@@ -9,6 +12,5 @@ standalone without depending on that (now private) monorepo:
 - :mod:`_vendored_mcp_common.mcp_utils` — ``ToolRegistry`` MCP tool
   registration helper.
 
-Only the symbols this server actually imports are vendored; keep this
-copy in sync with the upstream common layer when it changes.
+Only the modules this server imports are copied.
 """
