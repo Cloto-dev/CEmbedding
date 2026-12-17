@@ -88,7 +88,8 @@ path = "cembedding/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 # Package layout: the server modules live under cembedding/, including the
-# vendored mcp_common snapshot at cembedding/_vendored_mcp_common/. The root
+# shared MCP helpers copied from CPersona at cembedding/_vendored_mcp_common/
+# (scripts/sync-vendored-mcp-common.sh). The root
 # server.py is a shim for the git-clone / development path and is deliberately
 # excluded from the wheel so it never installs a top-level module.
 packages = ["cembedding"]
