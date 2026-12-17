@@ -192,6 +192,7 @@ Vectors already indexed with one precision stay usable with another (the mixed-p
 | Env var | Default | Description |
 |---------|---------|-------------|
 | `EMBEDDING_PROVIDER` | `api_openai` | Provider (see table above) |
+| `EMBEDDING_TRANSPORT` | `stdio` | `stdio`: MCP over stdio, with the REST endpoints on `EMBEDDING_HTTP_PORT` beside it. `streamable-http`: MCP over Streamable HTTP on `EMBEDDING_MCP_HTTP_PORT`, without the REST endpoints. `resident`: a local service the user's clients share, REST only (see [Run it as a local service](#run-it-as-a-local-service)) |
 | `EMBEDDING_HTTP_PORT` | `8401` | HTTP port for `/embed` |
 | `EMBEDDING_HTTP_HOST` | `127.0.0.1` | Address `/embed` binds to. Loopback is right for a single host; a container has to bind an address its peers can reach (see [Run it in a container](#run-it-in-a-container)). Moving it decides nothing about who may call — a token does |
 | `EMBEDDING_INDEX_ENABLED` | `true` | Enable the persistent vector index endpoints (`/index`, `/search`, `/remove`, `/purge`) |
@@ -260,6 +261,34 @@ binds loopback and the MCP transport binds `0.0.0.0` by default, but a tunnel or
 reverse proxy forwards to loopback all the same, so a loopback bind is no
 evidence that requests are local. If the process is reachable through a tunnel,
 a proxy, or any non-loopback interface, configure a token.
+
+## Run it as a local service
+
+With `EMBEDDING_TRANSPORT=resident` the server runs as a local service that one
+user's clients share: the first client that needs embeddings starts it, and the
+others find the same process instead of each loading a model of its own. It is
+meant to be started by a client, not by hand.
+
+It keeps three files in `~/.cembedding/`, a directory only you can enter:
+
+| File | What it is |
+|------|------------|
+| `service.json` | The record: the port, the process id, the token, and the versions a client checks before it uses the service |
+| `service.lock` | Held while a client finds or starts the service, and while the service stops |
+| `service.alive` | Held by the service for as long as it runs |
+
+It serves the REST endpoints only, not MCP. It binds a port of its own choosing
+on `127.0.0.1`, and on `::1` where the machine has it, makes a new token at every
+start and writes it only in the record. Every request must carry that token, and a client proves each new
+connection before it sends the token (`POST /api/v1/proof`, which answers
+without one): a program that took the port after the service stopped cannot
+pass. A request addressed to any other host name, or sent from a web page (one
+with an `Origin` header), is refused. `EMBEDDING_HTTP_HOST`,
+`EMBEDDING_HTTP_PORT` and `CEMBEDDING_AUTH_TOKEN` do not apply.
+
+It stops once no request has used it for 30 minutes, or on `SIGTERM` or
+`SIGINT`, and removes its record as it does. A second process started while one
+runs exits without serving.
 
 ## Use with CPersona
 

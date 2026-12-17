@@ -2135,10 +2135,9 @@ async def handle_purge(request: web.Request) -> web.Response:
         return web.json_response({"error": f"Purge failed: {e}"}, status=500)
 
 
-def build_http_app(auth_token: str | None) -> web.Application:
-    """The REST application: every route behind the same bearer middleware."""
-    middlewares = [aiohttp_bearer_middleware(auth_token)] if auth_token else []
-    app = web.Application(middlewares=middlewares)
+def add_rest_routes(app: web.Application) -> None:
+    """The REST endpoints, on ``app``: shared by the HTTP endpoint and the local
+    service (cembedding/service.py), which put different doors in front of them."""
     app.router.add_post("/embed", handle_embed)
     app.router.add_post("/count_tokens", handle_count_tokens)
     app.router.add_get("/capabilities", handle_capabilities)
@@ -2147,6 +2146,13 @@ def build_http_app(auth_token: str | None) -> web.Application:
         app.router.add_post("/search", handle_search)
         app.router.add_post("/remove", handle_remove)
         app.router.add_post("/purge", handle_purge)
+
+
+def build_http_app(auth_token: str | None) -> web.Application:
+    """The REST application: every route behind the same bearer middleware."""
+    middlewares = [aiohttp_bearer_middleware(auth_token)] if auth_token else []
+    app = web.Application(middlewares=middlewares)
+    add_rest_routes(app)
     return app
 
 
@@ -2470,8 +2476,25 @@ async def _run_streamable_http() -> None:
         logger.info("Embedding Streamable HTTP server shut down")
 
 
-async def main():
+async def open_backends() -> None:
+    """Load the provider and, when the index is enabled, open it."""
     global _provider, _vector_index
+    _provider = create_provider()
+    await _provider.initialize()
+    if EMBEDDING_INDEX_ENABLED:
+        _vector_index = VectorIndex(EMBEDDING_INDEX_DB_PATH)
+        await _vector_index.initialize()
+
+
+async def close_backends() -> None:
+    """Close what :func:`open_backends` opened."""
+    if _vector_index:
+        await _vector_index.shutdown()
+    if _provider is not None:
+        await _provider.shutdown()
+
+
+async def main():
 
     logging.basicConfig(
         level=logging.INFO,
@@ -2482,6 +2505,11 @@ async def main():
     if transport == "streamable-http":
         await _run_streamable_http()
         return
+    if transport == "resident":
+        from cembedding import service
+
+        await service.serve()
+        return
 
     logger.info(
         "Starting embedding server (provider=%s, http_port=%d, index=%s)",
@@ -2490,13 +2518,7 @@ async def main():
         "enabled" if EMBEDDING_INDEX_ENABLED else "disabled",
     )
 
-    _provider = create_provider()
-    await _provider.initialize()
-
-    # Initialize vector index if enabled
-    if EMBEDDING_INDEX_ENABLED:
-        _vector_index = VectorIndex(EMBEDDING_INDEX_DB_PATH)
-        await _vector_index.initialize()
+    await open_backends()
 
     # Start HTTP endpoint as background task
     http_task = asyncio.create_task(run_http_server(EMBEDDING_HTTP_PORT))
@@ -2514,9 +2536,7 @@ async def main():
             await http_task
         except asyncio.CancelledError:
             pass
-        if _vector_index:
-            await _vector_index.shutdown()
-        await _provider.shutdown()
+        await close_backends()
         logger.info("Embedding server shut down")
 
 
