@@ -291,9 +291,18 @@ why and exits without serving. Download the model first
 (`python -m cembedding.download_model`).
 
 It stops once no request has used it for 30 minutes (time the machine spends
-asleep does not count), or on `SIGTERM` or `SIGINT`, and removes its record as
-it does. A second process started while one
-runs exits without serving.
+asleep does not count), on `SIGTERM` or `SIGINT`, or when a client asks it to
+with `POST /api/v1/stop`, and removes its record as it does. The request to stop
+needs the token like every other request, so a client sends it on a proven
+connection, and it is refused for another host name or with an `Origin` header.
+The service answers it `{"stopping": true}` before it begins to stop, so a client can restart the
+service the same way on every system, including Windows, where the service has
+no signal handlers. As it stops, it answers new requests `503`, lets the
+requests in progress finish for up to 60 seconds, then closes its listeners,
+removes its record and lets go of `service.alive`. Only the local service has
+this route: the REST endpoint of the `stdio` transport, which may listen beyond
+loopback without a token, does not. A second process started while one runs
+exits without serving.
 
 ## Use with CPersona
 

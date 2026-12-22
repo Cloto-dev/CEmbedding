@@ -27,9 +27,13 @@ fetching a model is for the user to agree to, not something a started process
 does on its own.
 
 It stops once no request has used it for :data:`IDLE_SECS` while the machine
-was awake, or on SIGTERM or SIGINT. It stops under the start lock, so that no client finds it between the
-moment it decides to stop and the moment its record is gone: it answers new
-requests 503, lets the requests in progress finish for up to
+was awake, on SIGTERM or SIGINT, or when a client asks it to (``POST
+/api/v1/stop``, behind the same door as every other request). A client restarts
+the service that way on every system, Windows included, where the service has no
+signal handlers and a client should not end a process by its id. It answers that
+request before it begins to stop. It stops under the start lock, so that no client
+finds it between the moment it decides to stop and the moment its record is gone:
+it answers new requests 503, lets the requests in progress finish for up to
 :data:`FINISH_WAIT_SECS`, closes its listeners, removes its record and lets go of
 the liveness lock, and only then lets clients look again.
 """
@@ -64,6 +68,8 @@ STOP_LOCK_WAIT_SECS = 120.0
 #: How long the requests in progress as it stops may take to finish before it
 #: closes their connections.
 FINISH_WAIT_SECS = 60.0
+#: The route a client asks the service to stop at.
+STOP_PATH = "/api/v1/stop"
 
 #: Settings of the other transports that do not apply here.
 _NOT_APPLIED = ("EMBEDDING_HTTP_HOST", "EMBEDDING_HTTP_PORT", "CEMBEDDING_AUTH_TOKEN")
@@ -151,8 +157,9 @@ def door(token: str, port: int, state: State):
     return middleware
 
 
-def build_app(token: str, port: int, state: State) -> web.Application:
-    """The service's application: the proof and the REST endpoints behind :func:`door`."""
+def build_app(token: str, port: int, state: State, stop: asyncio.Event) -> web.Application:
+    """The service's application: the proof, the request to stop (which sets
+    ``stop``) and the REST endpoints, behind :func:`door`."""
 
     async def prove(request: web.Request) -> web.Response:
         try:
@@ -161,8 +168,21 @@ def build_app(token: str, port: int, state: State) -> web.Application:
             return _refused(e.status, e.message)
         return web.Response(text=service_proof.answer(token, nonce, port))
 
+    async def stop_service(request: web.Request) -> web.StreamResponse:
+        # Sent in full before the service begins to stop, so that the client is
+        # told it was heard rather than finding its connection closed under it.
+        answer = web.json_response({"stopping": True})
+        await answer.prepare(request)
+        await answer.write_eof()
+        stop.set()
+        return answer
+
     app = web.Application(middlewares=[door(token, port, state)])
     app.router.add_post(service_proof.PATH, prove)
+    # Here only. The REST endpoint of the stdio transport (server.build_http_app)
+    # may listen beyond loopback and need no token, so a request there must not
+    # be able to stop the process.
+    app.router.add_post(STOP_PATH, stop_service)
     server.add_rest_routes(app)
     return app
 
@@ -200,7 +220,7 @@ class _Liveness:
 
 
 async def serve() -> None:
-    """Run the local service until it is unused for :data:`IDLE_SECS` or signalled."""
+    """Run the local service until it is unused for :data:`IDLE_SECS`, signalled, or asked to stop."""
     for name in _NOT_APPLIED:
         if os.environ.get(name):
             logger.warning("%s does not apply to the local service and is ignored", name)
@@ -236,7 +256,7 @@ async def _serve(liveness: _Liveness) -> None:
     token = secrets.token_urlsafe(32)
     # _end has already given the requests in progress their time to finish
     # (_finish); a request still running when the listeners close is cut off.
-    runner = web.AppRunner(build_app(token, port, state), access_log=None, shutdown_timeout=1.0)
+    runner = web.AppRunner(build_app(token, port, state, stop), access_log=None, shutdown_timeout=1.0)
     await runner.setup()
     recorded = False
     try:

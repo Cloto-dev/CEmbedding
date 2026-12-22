@@ -9,11 +9,12 @@ import subprocess
 import sys
 import time
 import types
+from unittest import mock
 
 import httpx
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import make_mocked_request
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from cembedding import __version__, server, service
 from cembedding._vendored_mcp_common import fileperms, resident, service_proof
@@ -115,6 +116,25 @@ async def test_the_idle_watch_does_not_count_the_machine_asleep(monkeypatch):
     assert stop.is_set() and looks == [0.125, 0.25, 3600.25, 3600.375]
 
 
+async def test_the_answer_to_stop_is_sent_before_the_service_begins_to_stop():
+    stop = asyncio.Event()
+    app = service.build_app(TOKEN, PORT, service.State(), stop)
+    stop_set_when_written = []
+
+    async def written(*args, **kwargs):
+        stop_set_when_written.append(stop.is_set())
+
+    writer = mock.Mock()
+    writer.write_headers = writer.write = writer.write_eof = written
+    writer.drain = mock.AsyncMock()
+
+    request = make_mocked_request("POST", service.STOP_PATH, headers=_headers(), app=app, writer=writer)
+    match = await app.router.resolve(request)
+    answer = await match.handler(request)
+    assert answer.status == 200 and answer.prepared and stop.is_set()
+    assert stop_set_when_written and not any(stop_set_when_written)
+
+
 # --- serving -------------------------------------------------------------------
 
 
@@ -201,6 +221,98 @@ async def test_the_service_records_itself_and_answers_on_proven_connections(home
     assert home.closed
 
 
+async def _stop_asked(base, token, bearer=None, **headers):
+    """Ask the service at ``base`` to stop on a connection proven with ``token``,
+    sending ``bearer`` (``token`` unless given) as the credential."""
+    async with httpx.AsyncClient(transport=service_proof.AsyncProvingTransport(token), trust_env=False) as c:
+        auth = {"Authorization": f"Bearer {token if bearer is None else bearer}"}
+        return await c.post(f"{base}{service.STOP_PATH}", headers={**auth, **headers})
+
+
+async def test_the_service_stops_when_asked_and_only_through_its_door(home):
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    base = f"http://127.0.0.1:{info['port']}"
+    # Without the token, from a web page, or addressed to another host name, it
+    # is refused, and the service runs on.
+    assert (await _stop_asked(base, info["token"], bearer="wrong")).status_code == 401
+    assert (await _stop_asked(base, info["token"], Origin=base)).status_code == 403
+    assert (await _stop_asked(base, info["token"], Host="evil.example")).status_code == 421
+    async with httpx.AsyncClient(transport=service_proof.AsyncProvingTransport(info["token"]), trust_env=False) as c:
+        auth = {"Authorization": f"Bearer {info['token']}"}
+        assert (await c.get(f"{base}{service.STOP_PATH}", headers=auth)).status_code == 405
+    await asyncio.sleep(0.1)
+    assert not task.done() and resident.load_record(service.record_path()) == info
+    answer = await _stop_asked(base, info["token"])
+    assert answer.status_code == 200 and answer.json() == {"stopping": True}
+    # As an idle stop does: the record is removed and the liveness lock let go of.
+    await _stopped(task)
+    assert resident.load_record(service.record_path()) is None
+    assert resident.liveness_held(service.alive_path()) is False
+    assert home.closed
+
+
+class SlowProvider(FakeProvider):
+    """A provider whose embedding waits until it is let go of."""
+
+    def __init__(self):
+        super().__init__()
+        self.started = asyncio.Event()
+        self.go = asyncio.Event()
+
+    async def embed(self, texts):
+        self.started.set()
+        await self.go.wait()
+        return await super().embed(texts)
+
+
+async def test_a_request_in_progress_finishes_before_the_service_stops(home, monkeypatch):
+    provider = SlowProvider()
+    monkeypatch.setattr(server, "create_provider", lambda: provider)
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    base = f"http://127.0.0.1:{info['port']}"
+    async with httpx.AsyncClient(transport=service_proof.AsyncProvingTransport(info["token"]), trust_env=False) as c:
+        auth = {"Authorization": f"Bearer {info['token']}"}
+        embedding = asyncio.create_task(c.post(f"{base}/embed", json={"texts": ["ab"]}, headers=auth))
+        await asyncio.wait_for(provider.started.wait(), 5)
+        assert (await _stop_asked(base, info["token"])).status_code == 200
+        # Longer than closing the listeners takes once the requests have had their
+        # time (the server waits twice for its 1 s before it cuts a request off).
+        await asyncio.sleep(3.0)
+        assert not task.done() and not embedding.done()
+        assert resident.load_record(service.record_path()) == info
+        provider.go.set()
+        embedded = await asyncio.wait_for(embedding, 5)
+        assert embedded.status_code == 200 and embedded.json()["embeddings"] == [[2.0, 1.0]]
+    await _stopped(task)
+    assert resident.load_record(service.record_path()) is None
+
+
+async def test_a_request_that_does_not_finish_does_not_keep_the_service(home, monkeypatch):
+    provider = SlowProvider()
+    monkeypatch.setattr(server, "create_provider", lambda: provider)
+    monkeypatch.setattr(service, "FINISH_WAIT_SECS", 0.3)
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    base = f"http://127.0.0.1:{info['port']}"
+    async with httpx.AsyncClient(transport=service_proof.AsyncProvingTransport(info["token"]), trust_env=False) as c:
+        auth = {"Authorization": f"Bearer {info['token']}"}
+        embedding = asyncio.create_task(c.post(f"{base}/embed", json={"texts": ["ab"]}, headers=auth))
+        await asyncio.wait_for(provider.started.wait(), 5)
+        assert (await _stop_asked(base, info["token"])).status_code == 200
+        await _stopped(task)
+        assert resident.load_record(service.record_path()) is None
+        assert resident.liveness_held(service.alive_path()) is False
+        with pytest.raises(httpx.HTTPError):
+            await asyncio.wait_for(embedding, 5)
+
+
+async def test_the_http_endpoint_cannot_be_asked_to_stop():
+    async with TestClient(TestServer(server.build_http_app(None))) as client:
+        assert (await client.post(service.STOP_PATH)).status == 404
+
+
 async def test_the_service_stops_on_a_signal(home):
     task = asyncio.create_task(service.serve())
     await _record(task)
@@ -255,6 +367,39 @@ def test_a_started_process_serves_and_stops_on_sigterm(tmp_path):
         answer = service_proof.request("GET", f"http://127.0.0.1:{info['port']}/capabilities", info["token"])
         assert answer.status_code == 200 and answer.json()["identity"]["provider"] == "api_openai"
         proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=15) == 0, proc.stderr.read().decode()
+        assert resident.load_record(str(record)) is None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_a_started_process_stops_when_asked(tmp_path):
+    # The way to stop it on every system, Windows included, where it has no signal handlers.
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "USERPROFILE": str(tmp_path),
+        "EMBEDDING_TRANSPORT": "resident",
+        "EMBEDDING_PROVIDER": "api_openai",
+        "EMBEDDING_API_KEY": "unused",
+        "EMBEDDING_INDEX_ENABLED": "false",
+    }
+    if os.name == "nt":
+        env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "")
+    record = tmp_path / ".cembedding" / "service.json"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "cembedding"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while (info := resident.load_record(str(record))) is None:
+            assert proc.poll() is None, proc.stderr.read().decode()
+            assert time.monotonic() < deadline, "the process did not record itself"
+            time.sleep(0.05)
+        answer = service_proof.request("POST", f"http://127.0.0.1:{info['port']}{service.STOP_PATH}", info["token"])
+        assert answer.status_code == 200 and answer.json() == {"stopping": True}
         assert proc.wait(timeout=15) == 0, proc.stderr.read().decode()
         assert resident.load_record(str(record)) is None
     finally:
