@@ -124,20 +124,28 @@ async def test_the_idle_watch_does_not_count_the_machine_asleep(monkeypatch):
 async def test_the_answer_to_stop_is_sent_before_the_service_begins_to_stop():
     stop = asyncio.Event()
     app = service.build_app(TOKEN, PORT, service.State(), stop)
-    stop_set_when_written = []
+    app.freeze()  # as a running server's is: preparing an answer signals the app
+    calls = []
 
-    async def written(*args, **kwargs):
-        stop_set_when_written.append(stop.is_set())
+    def record(name):
+        async def call(*args, **kwargs):
+            calls.append((name, stop.is_set()))
 
+        return call
+
+    # The writer buffers the headers and sends what it has at write_eof, so that
+    # is the call that has to come before the service is told to stop.
     writer = mock.Mock()
-    writer.write_headers = writer.write = writer.write_eof = written
+    writer.write_headers = record("write_headers")
+    writer.write = record("write")
+    writer.write_eof = record("write_eof")
     writer.drain = mock.AsyncMock()
 
     request = make_mocked_request("POST", service.STOP_PATH, headers=_headers(), app=app, writer=writer)
     match = await app.router.resolve(request)
     answer = await match.handler(request)
-    assert answer.status == 200 and answer.prepared and stop.is_set()
-    assert stop_set_when_written and not any(stop_set_when_written)
+    assert answer.status == 200 and stop.is_set()
+    assert ("write_eof", False) in calls and not [name for name, stopping in calls if stopping]
 
 
 # --- serving -------------------------------------------------------------------
