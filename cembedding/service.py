@@ -40,7 +40,9 @@ look again.
 
 An answer still being written counts as use, but not without end: a client that
 has not read its answer within :data:`IDLE_SECS` has its connection closed, so
-that one which hangs does not keep the service running for ever.
+that one which stops reading does not keep the service running for ever. Sending
+a request has no such limit: a client that stalls partway through its body holds
+off the idle stop for as long as its connection stays open.
 """
 
 from __future__ import annotations
