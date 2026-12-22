@@ -292,6 +292,20 @@ async def test_the_service_stops_in_order(monkeypatch, tmp_path):
     monkeypatch.setattr(resident, "withdraw_record", lambda path, token: events.append(f"withdraw {token}"))
     await service._end(Runner(), state, "t", Liveness())
     assert events == ["lock", "cleanup stopping=True", "withdraw t", "release", "unlock"]
+    # The listeners close once the requests in progress have finished.
+    events.clear()
+    state = service.State()
+    state.in_flight = 1
+
+    async def finish():
+        await asyncio.sleep(0.2)
+        events.append("finished")
+        state.in_flight = 0
+
+    finishing = asyncio.create_task(finish())
+    await service._end(Runner(), state, "t", Liveness())
+    await finishing
+    assert events == ["lock", "finished", "cleanup stopping=True", "withdraw t", "release", "unlock"]
     # A service that never recorded itself has no record to remove.
     events.clear()
     state = service.State()

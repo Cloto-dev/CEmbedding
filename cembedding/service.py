@@ -29,8 +29,9 @@ does on its own.
 It stops once no request has used it for :data:`IDLE_SECS` while the machine
 was awake, or on SIGTERM or SIGINT. It stops under the start lock, so that no client finds it between the
 moment it decides to stop and the moment its record is gone: it answers new
-requests 503, closes its listeners, removes its record and lets go of the
-liveness lock, and only then lets clients look again.
+requests 503, lets the requests in progress finish for up to
+:data:`FINISH_WAIT_SECS`, closes its listeners, removes its record and lets go of
+the liveness lock, and only then lets clients look again.
 """
 
 from __future__ import annotations
@@ -60,6 +61,9 @@ IDLE_SECS = 30 * 60.0
 IDLE_CHECK_SECS = 60.0
 #: How long it waits for the start lock as it stops, before it stops anyway.
 STOP_LOCK_WAIT_SECS = 120.0
+#: How long the requests in progress as it stops may take to finish before it
+#: closes their connections.
+FINISH_WAIT_SECS = 60.0
 
 #: Settings of the other transports that do not apply here.
 _NOT_APPLIED = ("EMBEDDING_HTTP_HOST", "EMBEDDING_HTTP_PORT", "CEMBEDDING_AUTH_TOKEN")
@@ -230,7 +234,9 @@ async def _serve(liveness: _Liveness) -> None:
     socks, _ = listen.loopback()
     port = socks[0].getsockname()[1]
     token = secrets.token_urlsafe(32)
-    runner = web.AppRunner(build_app(token, port, state), access_log=None)
+    # _end has already given the requests in progress their time to finish
+    # (_finish); a request still running when the listeners close is cut off.
+    runner = web.AppRunner(build_app(token, port, state), access_log=None, shutdown_timeout=1.0)
     await runner.setup()
     recorded = False
     try:
@@ -263,10 +269,22 @@ async def _serve(liveness: _Liveness) -> None:
             sock.close()
 
 
+async def _finish(state: State) -> None:
+    """Wait for the requests in progress to finish, for up to :data:`FINISH_WAIT_SECS`."""
+    deadline = time.monotonic() + FINISH_WAIT_SECS
+    while state.in_flight and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    if state.in_flight:
+        logger.warning(
+            "%d request(s) still running after %.0f s; stopping without them", state.in_flight, FINISH_WAIT_SECS
+        )
+
+
 async def _end(runner: web.AppRunner, state: State, token: str | None, liveness: _Liveness) -> None:
-    """Stop under the start lock: answer 503, close the listeners, remove the record
-    and let go of the liveness lock, so that a client that looks next starts a new
-    service rather than finding this one on its way out."""
+    """Stop under the start lock: answer 503, let the requests in progress finish,
+    close the listeners, remove the record and let go of the liveness lock, so that
+    a client that looks next starts a new service rather than finding this one on
+    its way out."""
     lock = resident.start_lock(start_lock_path(), STOP_LOCK_WAIT_SECS)
     try:
         await asyncio.to_thread(lock.__enter__)
@@ -276,6 +294,7 @@ async def _end(runner: web.AppRunner, state: State, token: str | None, liveness:
         held = False
     try:
         state.stopping = True
+        await _finish(state)
         await runner.cleanup()
         if token is not None:
             try:
