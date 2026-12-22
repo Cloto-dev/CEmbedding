@@ -302,7 +302,9 @@ requests in progress finish, their answers written, for up to 60 seconds, then
 closes its listeners, removes its record and lets go of `service.alive`. Only
 the local service has this route: the REST endpoint of the `stdio` transport,
 which may listen beyond loopback without a token, does not. A second process
-started while one runs exits without serving.
+started while one runs exits without serving. An answer still being written
+counts as use, but a client that has not read its answer within 30 minutes has
+its connection closed, so that it cannot keep the service running.
 
 ## Use with CPersona
 

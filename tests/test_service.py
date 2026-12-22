@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import signal
 import socket
 import struct
@@ -389,6 +390,65 @@ async def test_an_answer_a_client_is_slow_to_read_is_written_in_full_before_the_
     assert len(json.loads(body)["embeddings"][0]) == LargeProvider.DIMENSIONS
     await _stopped(task)
     assert resident.load_record(service.record_path()) is None
+
+
+async def test_a_client_that_never_reads_its_answer_does_not_keep_the_service(home, monkeypatch, caplog):
+    monkeypatch.setattr(server, "create_provider", LargeProvider)
+    monkeypatch.setattr(service, "IDLE_SECS", 1.0)
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    sock, first = await _embed_unread(info["port"], info["token"])
+    try:
+        # Its answer being written is use until it has had IDLE_SECS to read it ...
+        await asyncio.wait({task}, timeout=0.5)
+        assert not task.done() and resident.load_record(service.record_path()) == info
+        # ... and then the service goes unused for as long again, and stops.
+        await _stopped(task, within=10.0)
+        assert resident.load_record(service.record_path()) is None
+        _, length, body = await _read_answer(sock, first)
+        assert len(body) < length
+    finally:
+        sock.close()
+    # Given up on, not waited out by the stop, and not an error of the server's.
+    assert "An answer was not read" in caplog.text and "still running" not in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], caplog.text
+
+
+async def test_a_client_that_read_its_answer_keeps_its_connection(home, monkeypatch):
+    monkeypatch.setattr(service, "IDLE_SECS", 0.3)
+    app = service.build_app(TOKEN, PORT, service.State(), asyncio.Event())
+    async with TestServer(app) as running:
+        reader, writer = await asyncio.open_connection("127.0.0.1", running.port)
+        try:
+            ask = f"GET /capabilities HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+            for _ in range(2):
+                writer.write(ask.encode())
+                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+                assert head.startswith(b"HTTP/1.1 200 ")
+                length = int(re.search(rb"(?i)content-length: (\d+)", head).group(1))
+                await asyncio.wait_for(reader.readexactly(length), 5)
+                # Longer than a client has to read an answer: this one was read.
+                await asyncio.sleep(0.6)
+        finally:
+            writer.close()
+
+
+async def test_an_answer_being_written_as_the_service_stops_has_the_whole_of_the_stops_wait(home, monkeypatch):
+    monkeypatch.setattr(server, "create_provider", LargeProvider)
+    monkeypatch.setattr(service, "IDLE_SECS", 2.0)
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    sock, first = await _embed_unread(info["port"], info["token"])
+    try:
+        assert (await _stop_asked(f"http://127.0.0.1:{info['port']}", info["token"])).status_code == 200
+        # The time a client has to read its answer runs out during the stop.
+        await asyncio.wait({task}, timeout=3.0)
+        assert not task.done()
+        status, length, body = await _read_answer(sock, first)
+    finally:
+        sock.close()
+    assert status == "HTTP/1.1 200 OK" and len(body) == length
+    await _stopped(task)
 
 
 async def test_a_client_gone_before_its_answer_is_written_is_not_an_error(home, monkeypatch, caplog):

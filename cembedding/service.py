@@ -37,6 +37,10 @@ it answers new requests 503, lets the requests in progress finish, their
 answers written, for up to :data:`FINISH_WAIT_SECS`, closes its listeners,
 removes its record and lets go of the liveness lock, and only then lets clients
 look again.
+
+An answer still being written counts as use, but not without end: a client that
+has not read its answer within :data:`IDLE_SECS` has its connection closed, so
+that one which hangs does not keep the service running for ever.
 """
 
 from __future__ import annotations
@@ -62,6 +66,7 @@ DEFAULT_DIR = "~/.cembedding"
 #: The REST contract the service keeps, which a client checks in the record.
 API_VERSION = 1
 #: How long nothing may use the service before it stops, and how often it looks.
+#: Also how long a client may take to read its answer.
 IDLE_SECS = 30 * 60.0
 IDLE_CHECK_SECS = 60.0
 #: How long it waits for the start lock as it stops, before it stops anyway.
@@ -128,6 +133,18 @@ def _refused(status: int, message: str) -> web.Response:
     return web.json_response({"error": message}, status=status)
 
 
+def _give_up_answer(request: web.Request, state: State) -> None:
+    """Close the connection of a client that has not read its answer.
+
+    Not while the service stops: what it waits for then has its own bound
+    (:data:`FINISH_WAIT_SECS`), which a request in progress is promised in full.
+    """
+    if state.stopping or request.transport is None:
+        return
+    logger.warning("An answer was not read within %.0f minute(s); closing its connection", IDLE_SECS / 60)
+    request.transport.abort()
+
+
 def door(token: str, port: int, state: State):
     """The middleware every request passes before it reaches a route."""
     hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
@@ -156,10 +173,17 @@ def door(token: str, port: int, state: State):
             # stop waits only for the requests in progress, and an answer still
             # being written to a client slow to read would otherwise be cut off
             # when the listeners close. A client gone meanwhile is the server's
-            # to note, as it is for an answer it writes itself.
-            with contextlib.suppress(ConnectionError):
-                await response.prepare(request)
-                await response.write_eof()
+            # to note, as it is for an answer it writes itself. The write has no
+            # limit of its own, and a request in progress holds off the idle stop,
+            # so a client that never reads is given up on: closing its connection
+            # ends the write as its going away would.
+            unread = asyncio.get_running_loop().call_later(IDLE_SECS, _give_up_answer, request, state)
+            try:
+                with contextlib.suppress(ConnectionError):
+                    await response.prepare(request)
+                    await response.write_eof()
+            finally:
+                unread.cancel()
             return response
         finally:
             state.in_flight -= 1
