@@ -33,9 +33,10 @@ the service that way on every system, Windows included, where the service has no
 signal handlers and a client should not end a process by its id. It answers that
 request before it begins to stop. It stops under the start lock, so that no client
 finds it between the moment it decides to stop and the moment its record is gone:
-it answers new requests 503, lets the requests in progress finish for up to
-:data:`FINISH_WAIT_SECS`, closes its listeners, removes its record and lets go of
-the liveness lock, and only then lets clients look again.
+it answers new requests 503, lets the requests in progress finish, their
+answers written, for up to :data:`FINISH_WAIT_SECS`, closes its listeners,
+removes its record and lets go of the liveness lock, and only then lets clients
+look again.
 """
 
 from __future__ import annotations
@@ -149,7 +150,17 @@ def door(token: str, port: int, state: State):
             return web.json_response({"error": "unauthorized"}, status=401, headers={"WWW-Authenticate": "Bearer"})
         state.in_flight += 1
         try:
-            return await handler(request)
+            response = await handler(request)
+            # Written here rather than by the server after the door returns, so
+            # that a request stays in progress until its answer is written: a
+            # stop waits only for the requests in progress, and an answer still
+            # being written to a client slow to read would otherwise be cut off
+            # when the listeners close. A client gone meanwhile is the server's
+            # to note, as it is for an answer it writes itself.
+            with contextlib.suppress(ConnectionError):
+                await response.prepare(request)
+                await response.write_eof()
+            return response
         finally:
             state.in_flight -= 1
             state.last = time.monotonic()

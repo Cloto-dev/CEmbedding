@@ -298,11 +298,11 @@ connection, and it is refused for another host name or with an `Origin` header.
 The service answers it `{"stopping": true}` before it begins to stop, so a client can restart the
 service the same way on every system, including Windows, where the service has
 no signal handlers. As it stops, it answers new requests `503`, lets the
-requests in progress finish for up to 60 seconds, then closes its listeners,
-removes its record and lets go of `service.alive`. Only the local service has
-this route: the REST endpoint of the `stdio` transport, which may listen beyond
-loopback without a token, does not. A second process started while one runs
-exits without serving.
+requests in progress finish, their answers written, for up to 60 seconds, then
+closes its listeners, removes its record and lets go of `service.alive`. Only
+the local service has this route: the REST endpoint of the `stdio` transport,
+which may listen beyond loopback without a token, does not. A second process
+started while one runs exits without serving.
 
 ## Use with CPersona
 

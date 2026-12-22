@@ -3,8 +3,13 @@ itself and how it stops, driven in this process with a provider that has no mode
 and once as a real process."""
 
 import asyncio
+import contextlib
+import json
+import logging
 import os
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -306,6 +311,93 @@ async def test_a_request_that_does_not_finish_does_not_keep_the_service(home, mo
         assert resident.liveness_held(service.alive_path()) is False
         with pytest.raises(httpx.HTTPError):
             await asyncio.wait_for(embedding, 5)
+
+
+class LargeProvider(FakeProvider):
+    """A provider whose vectors make an answer of some megabytes: more than the
+    socket buffers between the service and a client that does not read hold."""
+
+    DIMENSIONS = 200_000
+
+    async def embed(self, texts):
+        return [[0.123456789012345] * self.DIMENSIONS for _ in texts]
+
+    def dimensions(self):
+        return self.DIMENSIONS
+
+
+async def _embed_unread(port, token):
+    """A connection that has asked for an embedding and reads only the first byte
+    of the answer, so that the rest waits on it."""
+    loop = asyncio.get_running_loop()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    sock.setblocking(False)
+    await loop.sock_connect(sock, ("127.0.0.1", port))
+    body = json.dumps({"texts": ["ab"]}).encode()
+    head = (
+        f"POST /embed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n"
+        f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+    )
+    await loop.sock_sendall(sock, head.encode() + body)
+    first = await asyncio.wait_for(loop.sock_recv(sock, 1), 10)
+    assert first
+    return sock, first
+
+
+async def _read_answer(sock, first):
+    """The status line and the body the connection receives until it is closed,
+    with the length its header announced."""
+    loop = asyncio.get_running_loop()
+    data = first
+    with contextlib.suppress(ConnectionError):
+        while chunk := await asyncio.wait_for(loop.sock_recv(sock, 1 << 16), 10):
+            data += chunk
+    sock.close()
+    head, _, body = data.partition(b"\r\n\r\n")
+    lines = head.decode().split("\r\n")
+    length = next(int(line.split(":", 1)[1]) for line in lines if line.lower().startswith("content-length:"))
+    return lines[0], length, body
+
+
+async def test_an_answer_a_client_is_slow_to_read_is_written_in_full_before_the_service_stops(home, monkeypatch):
+    monkeypatch.setattr(server, "create_provider", LargeProvider)
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    sock, first = await _embed_unread(info["port"], info["token"])
+    try:
+        # The handler has returned; its answer waits on a client that does not read.
+        assert (await _stop_asked(f"http://127.0.0.1:{info['port']}", info["token"])).status_code == 200
+        # Longer than the server gives a connection once its listeners close. The
+        # process ends when serve() returns, and with it whatever of the answer it
+        # has not yet written; in this test's process the loop would go on
+        # writing it, so what is checked is that serve() has not returned.
+        await asyncio.wait({task}, timeout=3.0)
+        assert not task.done() and resident.load_record(service.record_path()) == info
+        status, length, body = await _read_answer(sock, first)
+    finally:
+        sock.close()
+    assert status == "HTTP/1.1 200 OK" and len(body) == length
+    assert len(json.loads(body)["embeddings"][0]) == LargeProvider.DIMENSIONS
+    await _stopped(task)
+    assert resident.load_record(service.record_path()) is None
+
+
+async def test_a_client_gone_before_its_answer_is_written_is_not_an_error(home, monkeypatch, caplog):
+    monkeypatch.setattr(server, "create_provider", LargeProvider)
+    monkeypatch.setattr(service, "FINISH_WAIT_SECS", 5.0)
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    sock, _ = await _embed_unread(info["port"], info["token"])
+    # Gone at once, with the connection reset rather than closed in order.
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    sock.close()
+    started = time.monotonic()
+    assert (await _stop_asked(f"http://127.0.0.1:{info['port']}", info["token"])).status_code == 200
+    await _stopped(task, within=10.0)
+    # Its request ended with the connection rather than at the end of the wait.
+    assert time.monotonic() - started < service.FINISH_WAIT_SECS
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], caplog.text
 
 
 async def test_the_http_endpoint_cannot_be_asked_to_stop():
