@@ -27,10 +27,22 @@ fetching a model is for the user to agree to, not something a started process
 does on its own.
 
 It stops once no request has used it for :data:`IDLE_SECS` while the machine
-was awake, or on SIGTERM or SIGINT. It stops under the start lock, so that no client finds it between the
-moment it decides to stop and the moment its record is gone: it answers new
-requests 503, closes its listeners, removes its record and lets go of the
-liveness lock, and only then lets clients look again.
+was awake, on SIGTERM or SIGINT, or when a client asks it to (``POST
+/api/v1/stop``, behind the same door as every other request). A client restarts
+the service that way on every system, Windows included, where the service has no
+signal handlers and a client should not end a process by its id. It answers that
+request before it begins to stop. It stops under the start lock, so that no client
+finds it between the moment it decides to stop and the moment its record is gone:
+it answers new requests 503, lets the requests in progress finish, their
+answers written, for up to :data:`FINISH_WAIT_SECS`, closes its listeners,
+removes its record and lets go of the liveness lock, and only then lets clients
+look again.
+
+An answer still being written counts as use, but not without end: a client that
+has not read its answer within :data:`IDLE_SECS` has its connection closed, so
+that one which stops reading does not keep the service running for ever. Sending
+a request has no such limit: a client that stalls partway through its body holds
+off the idle stop for as long as its connection stays open.
 """
 
 from __future__ import annotations
@@ -56,10 +68,16 @@ DEFAULT_DIR = "~/.cembedding"
 #: The REST contract the service keeps, which a client checks in the record.
 API_VERSION = 1
 #: How long nothing may use the service before it stops, and how often it looks.
+#: Also how long a client may take to read its answer.
 IDLE_SECS = 30 * 60.0
 IDLE_CHECK_SECS = 60.0
 #: How long it waits for the start lock as it stops, before it stops anyway.
 STOP_LOCK_WAIT_SECS = 120.0
+#: How long the requests in progress as it stops may take to finish before it
+#: closes their connections.
+FINISH_WAIT_SECS = 60.0
+#: The route a client asks the service to stop at.
+STOP_PATH = "/api/v1/stop"
 
 #: Settings of the other transports that do not apply here.
 _NOT_APPLIED = ("EMBEDDING_HTTP_HOST", "EMBEDDING_HTTP_PORT", "CEMBEDDING_AUTH_TOKEN")
@@ -117,6 +135,18 @@ def _refused(status: int, message: str) -> web.Response:
     return web.json_response({"error": message}, status=status)
 
 
+def _give_up_answer(request: web.Request, state: State) -> None:
+    """Close the connection of a client that has not read its answer.
+
+    Not while the service stops: what it waits for then has its own bound
+    (:data:`FINISH_WAIT_SECS`), which a request in progress is promised in full.
+    """
+    if state.stopping or request.transport is None:
+        return
+    logger.warning("An answer was not read within %.0f minute(s); closing its connection", IDLE_SECS / 60)
+    request.transport.abort()
+
+
 def door(token: str, port: int, state: State):
     """The middleware every request passes before it reaches a route."""
     hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
@@ -139,7 +169,24 @@ def door(token: str, port: int, state: State):
             return web.json_response({"error": "unauthorized"}, status=401, headers={"WWW-Authenticate": "Bearer"})
         state.in_flight += 1
         try:
-            return await handler(request)
+            response = await handler(request)
+            # Written here rather than by the server after the door returns, so
+            # that a request stays in progress until its answer is written: a
+            # stop waits only for the requests in progress, and an answer still
+            # being written to a client slow to read would otherwise be cut off
+            # when the listeners close. A client gone meanwhile is the server's
+            # to note, as it is for an answer it writes itself. The write has no
+            # limit of its own, and a request in progress holds off the idle stop,
+            # so a client that never reads is given up on: closing its connection
+            # ends the write as its going away would.
+            unread = asyncio.get_running_loop().call_later(IDLE_SECS, _give_up_answer, request, state)
+            try:
+                with contextlib.suppress(ConnectionError):
+                    await response.prepare(request)
+                    await response.write_eof()
+            finally:
+                unread.cancel()
+            return response
         finally:
             state.in_flight -= 1
             state.last = time.monotonic()
@@ -147,8 +194,9 @@ def door(token: str, port: int, state: State):
     return middleware
 
 
-def build_app(token: str, port: int, state: State) -> web.Application:
-    """The service's application: the proof and the REST endpoints behind :func:`door`."""
+def build_app(token: str, port: int, state: State, stop: asyncio.Event) -> web.Application:
+    """The service's application: the proof, the request to stop (which sets
+    ``stop``) and the REST endpoints, behind :func:`door`."""
 
     async def prove(request: web.Request) -> web.Response:
         try:
@@ -157,8 +205,21 @@ def build_app(token: str, port: int, state: State) -> web.Application:
             return _refused(e.status, e.message)
         return web.Response(text=service_proof.answer(token, nonce, port))
 
+    async def stop_service(request: web.Request) -> web.StreamResponse:
+        # Sent in full before the service begins to stop, so that the client is
+        # told it was heard rather than finding its connection closed under it.
+        answer = web.json_response({"stopping": True})
+        await answer.prepare(request)
+        await answer.write_eof()
+        stop.set()
+        return answer
+
     app = web.Application(middlewares=[door(token, port, state)])
     app.router.add_post(service_proof.PATH, prove)
+    # Here only. The REST endpoint of the stdio transport (server.build_http_app)
+    # may listen beyond loopback and need no token, so a request there must not
+    # be able to stop the process.
+    app.router.add_post(STOP_PATH, stop_service)
     server.add_rest_routes(app)
     return app
 
@@ -196,7 +257,7 @@ class _Liveness:
 
 
 async def serve() -> None:
-    """Run the local service until it is unused for :data:`IDLE_SECS` or signalled."""
+    """Run the local service until it is unused for :data:`IDLE_SECS`, signalled, or asked to stop."""
     for name in _NOT_APPLIED:
         if os.environ.get(name):
             logger.warning("%s does not apply to the local service and is ignored", name)
@@ -230,7 +291,9 @@ async def _serve(liveness: _Liveness) -> None:
     socks, _ = listen.loopback()
     port = socks[0].getsockname()[1]
     token = secrets.token_urlsafe(32)
-    runner = web.AppRunner(build_app(token, port, state), access_log=None)
+    # _end has already given the requests in progress their time to finish
+    # (_finish); a request still running when the listeners close is cut off.
+    runner = web.AppRunner(build_app(token, port, state, stop), access_log=None, shutdown_timeout=1.0)
     await runner.setup()
     recorded = False
     try:
@@ -263,10 +326,22 @@ async def _serve(liveness: _Liveness) -> None:
             sock.close()
 
 
+async def _finish(state: State) -> None:
+    """Wait for the requests in progress to finish, for up to :data:`FINISH_WAIT_SECS`."""
+    deadline = time.monotonic() + FINISH_WAIT_SECS
+    while state.in_flight and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    if state.in_flight:
+        logger.warning(
+            "%d request(s) still running after %.0f s; stopping without them", state.in_flight, FINISH_WAIT_SECS
+        )
+
+
 async def _end(runner: web.AppRunner, state: State, token: str | None, liveness: _Liveness) -> None:
-    """Stop under the start lock: answer 503, close the listeners, remove the record
-    and let go of the liveness lock, so that a client that looks next starts a new
-    service rather than finding this one on its way out."""
+    """Stop under the start lock: answer 503, let the requests in progress finish,
+    close the listeners, remove the record and let go of the liveness lock, so that
+    a client that looks next starts a new service rather than finding this one on
+    its way out."""
     lock = resident.start_lock(start_lock_path(), STOP_LOCK_WAIT_SECS)
     try:
         await asyncio.to_thread(lock.__enter__)
@@ -276,6 +351,7 @@ async def _end(runner: web.AppRunner, state: State, token: str | None, liveness:
         held = False
     try:
         state.stopping = True
+        await _finish(state)
         await runner.cleanup()
         if token is not None:
             try:

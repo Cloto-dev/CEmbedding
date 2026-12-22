@@ -3,17 +3,24 @@ itself and how it stops, driven in this process with a provider that has no mode
 and once as a real process."""
 
 import asyncio
+import contextlib
+import json
+import logging
 import os
+import re
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
 import types
+from unittest import mock
 
 import httpx
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import make_mocked_request
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from cembedding import __version__, server, service
 from cembedding._vendored_mcp_common import fileperms, resident, service_proof
@@ -115,6 +122,33 @@ async def test_the_idle_watch_does_not_count_the_machine_asleep(monkeypatch):
     assert stop.is_set() and looks == [0.125, 0.25, 3600.25, 3600.375]
 
 
+async def test_the_answer_to_stop_is_sent_before_the_service_begins_to_stop():
+    stop = asyncio.Event()
+    app = service.build_app(TOKEN, PORT, service.State(), stop)
+    app.freeze()  # as a running server's is: preparing an answer signals the app
+    calls = []
+
+    def record(name):
+        async def call(*args, **kwargs):
+            calls.append((name, stop.is_set()))
+
+        return call
+
+    # The writer buffers the headers and sends what it has at write_eof, so that
+    # is the call that has to come before the service is told to stop.
+    writer = mock.Mock()
+    writer.write_headers = record("write_headers")
+    writer.write = record("write")
+    writer.write_eof = record("write_eof")
+    writer.drain = mock.AsyncMock()
+
+    request = make_mocked_request("POST", service.STOP_PATH, headers=_headers(), app=app, writer=writer)
+    match = await app.router.resolve(request)
+    answer = await match.handler(request)
+    assert answer.status == 200 and stop.is_set()
+    assert ("write_eof", False) in calls and not [name for name, stopping in calls if stopping]
+
+
 # --- serving -------------------------------------------------------------------
 
 
@@ -201,6 +235,244 @@ async def test_the_service_records_itself_and_answers_on_proven_connections(home
     assert home.closed
 
 
+async def _stop_asked(base, token, bearer=None, **headers):
+    """Ask the service at ``base`` to stop on a connection proven with ``token``,
+    sending ``bearer`` (``token`` unless given) as the credential."""
+    async with httpx.AsyncClient(transport=service_proof.AsyncProvingTransport(token), trust_env=False) as c:
+        auth = {"Authorization": f"Bearer {token if bearer is None else bearer}"}
+        return await c.post(f"{base}{service.STOP_PATH}", headers={**auth, **headers})
+
+
+async def test_the_service_stops_when_asked_and_only_through_its_door(home):
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    base = f"http://127.0.0.1:{info['port']}"
+    # Without the token, from a web page, or addressed to another host name, it
+    # is refused, and the service runs on.
+    assert (await _stop_asked(base, info["token"], bearer="wrong")).status_code == 401
+    assert (await _stop_asked(base, info["token"], Origin=base)).status_code == 403
+    assert (await _stop_asked(base, info["token"], Host="evil.example")).status_code == 421
+    async with httpx.AsyncClient(transport=service_proof.AsyncProvingTransport(info["token"]), trust_env=False) as c:
+        auth = {"Authorization": f"Bearer {info['token']}"}
+        assert (await c.get(f"{base}{service.STOP_PATH}", headers=auth)).status_code == 405
+    await asyncio.sleep(0.1)
+    assert not task.done() and resident.load_record(service.record_path()) == info
+    answer = await _stop_asked(base, info["token"])
+    assert answer.status_code == 200 and answer.json() == {"stopping": True}
+    # As an idle stop does: the record is removed and the liveness lock let go of.
+    await _stopped(task)
+    assert resident.load_record(service.record_path()) is None
+    assert resident.liveness_held(service.alive_path()) is False
+    assert home.closed
+
+
+class SlowProvider(FakeProvider):
+    """A provider whose embedding waits until it is let go of."""
+
+    def __init__(self):
+        super().__init__()
+        self.started = asyncio.Event()
+        self.go = asyncio.Event()
+
+    async def embed(self, texts):
+        self.started.set()
+        await self.go.wait()
+        return await super().embed(texts)
+
+
+async def test_a_request_in_progress_finishes_before_the_service_stops(home, monkeypatch):
+    provider = SlowProvider()
+    monkeypatch.setattr(server, "create_provider", lambda: provider)
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    base = f"http://127.0.0.1:{info['port']}"
+    async with httpx.AsyncClient(transport=service_proof.AsyncProvingTransport(info["token"]), trust_env=False) as c:
+        auth = {"Authorization": f"Bearer {info['token']}"}
+        embedding = asyncio.create_task(c.post(f"{base}/embed", json={"texts": ["ab"]}, headers=auth))
+        await asyncio.wait_for(provider.started.wait(), 5)
+        assert (await _stop_asked(base, info["token"])).status_code == 200
+        # Longer than closing the listeners takes once the requests have had their
+        # time (the server waits twice for its 1 s before it cuts a request off).
+        await asyncio.sleep(3.0)
+        assert not task.done() and not embedding.done()
+        assert resident.load_record(service.record_path()) == info
+        provider.go.set()
+        embedded = await asyncio.wait_for(embedding, 5)
+        assert embedded.status_code == 200 and embedded.json()["embeddings"] == [[2.0, 1.0]]
+    await _stopped(task)
+    assert resident.load_record(service.record_path()) is None
+
+
+async def test_a_request_that_does_not_finish_does_not_keep_the_service(home, monkeypatch):
+    provider = SlowProvider()
+    monkeypatch.setattr(server, "create_provider", lambda: provider)
+    monkeypatch.setattr(service, "FINISH_WAIT_SECS", 0.3)
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    base = f"http://127.0.0.1:{info['port']}"
+    async with httpx.AsyncClient(transport=service_proof.AsyncProvingTransport(info["token"]), trust_env=False) as c:
+        auth = {"Authorization": f"Bearer {info['token']}"}
+        embedding = asyncio.create_task(c.post(f"{base}/embed", json={"texts": ["ab"]}, headers=auth))
+        await asyncio.wait_for(provider.started.wait(), 5)
+        assert (await _stop_asked(base, info["token"])).status_code == 200
+        await _stopped(task)
+        assert resident.load_record(service.record_path()) is None
+        assert resident.liveness_held(service.alive_path()) is False
+        with pytest.raises(httpx.HTTPError):
+            await asyncio.wait_for(embedding, 5)
+
+
+class LargeProvider(FakeProvider):
+    """A provider whose vectors make an answer of some megabytes: more than the
+    socket buffers between the service and a client that does not read hold."""
+
+    DIMENSIONS = 200_000
+
+    async def embed(self, texts):
+        return [[0.123456789012345] * self.DIMENSIONS for _ in texts]
+
+    def dimensions(self):
+        return self.DIMENSIONS
+
+
+async def _embed_unread(port, token):
+    """A connection that has asked for an embedding and reads only the first byte
+    of the answer, so that the rest waits on it."""
+    loop = asyncio.get_running_loop()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    sock.setblocking(False)
+    await loop.sock_connect(sock, ("127.0.0.1", port))
+    body = json.dumps({"texts": ["ab"]}).encode()
+    head = (
+        f"POST /embed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n"
+        f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+    )
+    await loop.sock_sendall(sock, head.encode() + body)
+    first = await asyncio.wait_for(loop.sock_recv(sock, 1), 10)
+    assert first
+    return sock, first
+
+
+async def _read_answer(sock, first):
+    """The status line and the body the connection receives until it is closed,
+    with the length its header announced."""
+    loop = asyncio.get_running_loop()
+    data = first
+    with contextlib.suppress(ConnectionError):
+        while chunk := await asyncio.wait_for(loop.sock_recv(sock, 1 << 16), 10):
+            data += chunk
+    sock.close()
+    head, _, body = data.partition(b"\r\n\r\n")
+    lines = head.decode().split("\r\n")
+    length = next(int(line.split(":", 1)[1]) for line in lines if line.lower().startswith("content-length:"))
+    return lines[0], length, body
+
+
+async def test_an_answer_a_client_is_slow_to_read_is_written_in_full_before_the_service_stops(home, monkeypatch):
+    monkeypatch.setattr(server, "create_provider", LargeProvider)
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    sock, first = await _embed_unread(info["port"], info["token"])
+    try:
+        # The handler has returned; its answer waits on a client that does not read.
+        assert (await _stop_asked(f"http://127.0.0.1:{info['port']}", info["token"])).status_code == 200
+        # Longer than the server gives a connection once its listeners close. The
+        # process ends when serve() returns, and with it whatever of the answer it
+        # has not yet written; in this test's process the loop would go on
+        # writing it, so what is checked is that serve() has not returned.
+        await asyncio.wait({task}, timeout=3.0)
+        assert not task.done() and resident.load_record(service.record_path()) == info
+        status, length, body = await _read_answer(sock, first)
+    finally:
+        sock.close()
+    assert status == "HTTP/1.1 200 OK" and len(body) == length
+    assert len(json.loads(body)["embeddings"][0]) == LargeProvider.DIMENSIONS
+    await _stopped(task)
+    assert resident.load_record(service.record_path()) is None
+
+
+async def test_a_client_that_never_reads_its_answer_does_not_keep_the_service(home, monkeypatch, caplog):
+    monkeypatch.setattr(server, "create_provider", LargeProvider)
+    monkeypatch.setattr(service, "IDLE_SECS", 1.0)
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    sock, first = await _embed_unread(info["port"], info["token"])
+    try:
+        # Its answer being written is use until it has had IDLE_SECS to read it ...
+        await asyncio.wait({task}, timeout=0.5)
+        assert not task.done() and resident.load_record(service.record_path()) == info
+        # ... and then the service goes unused for as long again, and stops.
+        await _stopped(task, within=10.0)
+        assert resident.load_record(service.record_path()) is None
+        _, length, body = await _read_answer(sock, first)
+        assert len(body) < length
+    finally:
+        sock.close()
+    # Given up on, not waited out by the stop, and not an error of the server's.
+    assert "An answer was not read" in caplog.text and "still running" not in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], caplog.text
+
+
+async def test_a_client_that_read_its_answer_keeps_its_connection(home, monkeypatch):
+    monkeypatch.setattr(service, "IDLE_SECS", 0.3)
+    app = service.build_app(TOKEN, PORT, service.State(), asyncio.Event())
+    async with TestServer(app) as running:
+        reader, writer = await asyncio.open_connection("127.0.0.1", running.port)
+        try:
+            ask = f"GET /capabilities HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+            for _ in range(2):
+                writer.write(ask.encode())
+                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+                assert head.startswith(b"HTTP/1.1 200 ")
+                length = int(re.search(rb"(?i)content-length: (\d+)", head).group(1))
+                await asyncio.wait_for(reader.readexactly(length), 5)
+                # Longer than a client has to read an answer: this one was read.
+                await asyncio.sleep(0.6)
+        finally:
+            writer.close()
+
+
+async def test_an_answer_being_written_as_the_service_stops_has_the_whole_of_the_stops_wait(home, monkeypatch):
+    monkeypatch.setattr(server, "create_provider", LargeProvider)
+    monkeypatch.setattr(service, "IDLE_SECS", 2.0)
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    sock, first = await _embed_unread(info["port"], info["token"])
+    try:
+        assert (await _stop_asked(f"http://127.0.0.1:{info['port']}", info["token"])).status_code == 200
+        # The time a client has to read its answer runs out during the stop.
+        await asyncio.wait({task}, timeout=3.0)
+        assert not task.done()
+        status, length, body = await _read_answer(sock, first)
+    finally:
+        sock.close()
+    assert status == "HTTP/1.1 200 OK" and len(body) == length
+    await _stopped(task)
+
+
+async def test_a_client_gone_before_its_answer_is_written_is_not_an_error(home, monkeypatch, caplog):
+    monkeypatch.setattr(server, "create_provider", LargeProvider)
+    monkeypatch.setattr(service, "FINISH_WAIT_SECS", 5.0)
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    sock, _ = await _embed_unread(info["port"], info["token"])
+    # Gone at once, with the connection reset rather than closed in order.
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    sock.close()
+    started = time.monotonic()
+    assert (await _stop_asked(f"http://127.0.0.1:{info['port']}", info["token"])).status_code == 200
+    await _stopped(task, within=10.0)
+    # Its request ended with the connection rather than at the end of the wait.
+    assert time.monotonic() - started < service.FINISH_WAIT_SECS
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], caplog.text
+
+
+async def test_the_http_endpoint_cannot_be_asked_to_stop():
+    async with TestClient(TestServer(server.build_http_app(None))) as client:
+        assert (await client.post(service.STOP_PATH)).status == 404
+
+
 async def test_the_service_stops_on_a_signal(home):
     task = asyncio.create_task(service.serve())
     await _record(task)
@@ -263,6 +535,39 @@ def test_a_started_process_serves_and_stops_on_sigterm(tmp_path):
             proc.wait()
 
 
+def test_a_started_process_stops_when_asked(tmp_path):
+    # The way to stop it on every system, Windows included, where it has no signal handlers.
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "USERPROFILE": str(tmp_path),
+        "EMBEDDING_TRANSPORT": "resident",
+        "EMBEDDING_PROVIDER": "api_openai",
+        "EMBEDDING_API_KEY": "unused",
+        "EMBEDDING_INDEX_ENABLED": "false",
+    }
+    if os.name == "nt":
+        env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "")
+    record = tmp_path / ".cembedding" / "service.json"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "cembedding"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while (info := resident.load_record(str(record))) is None:
+            assert proc.poll() is None, proc.stderr.read().decode()
+            assert time.monotonic() < deadline, "the process did not record itself"
+            time.sleep(0.05)
+        answer = service_proof.request("POST", f"http://127.0.0.1:{info['port']}{service.STOP_PATH}", info["token"])
+        assert answer.status_code == 200 and answer.json() == {"stopping": True}
+        assert proc.wait(timeout=15) == 0, proc.stderr.read().decode()
+        assert resident.load_record(str(record)) is None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 # --- the order it stops in, and what does not apply -----------------------------
 
 
@@ -292,6 +597,20 @@ async def test_the_service_stops_in_order(monkeypatch, tmp_path):
     monkeypatch.setattr(resident, "withdraw_record", lambda path, token: events.append(f"withdraw {token}"))
     await service._end(Runner(), state, "t", Liveness())
     assert events == ["lock", "cleanup stopping=True", "withdraw t", "release", "unlock"]
+    # The listeners close once the requests in progress have finished.
+    events.clear()
+    state = service.State()
+    state.in_flight = 1
+
+    async def finish():
+        await asyncio.sleep(0.2)
+        events.append("finished")
+        state.in_flight = 0
+
+    finishing = asyncio.create_task(finish())
+    await service._end(Runner(), state, "t", Liveness())
+    await finishing
+    assert events == ["lock", "finished", "cleanup stopping=True", "withdraw t", "release", "unlock"]
     # A service that never recorded itself has no record to remove.
     events.clear()
     state = service.State()
