@@ -2489,8 +2489,6 @@ async def _run_streamable_http() -> None:
     /embedding/mcp and /embedding so it can coexist with other services
     behind path-based reverse proxies.
     """
-    global _provider, _vector_index
-
     import contextlib
     from collections.abc import AsyncIterator
 
@@ -2508,12 +2506,7 @@ async def _run_streamable_http() -> None:
     auth_token = resolve_auth_token()
     check_startup("Streamable HTTP MCP", f"{host}:{port}", auth_token)
 
-    _provider = create_provider()
-    await _provider.initialize()
-
-    if EMBEDDING_INDEX_ENABLED:
-        _vector_index = VectorIndex(EMBEDDING_INDEX_DB_PATH)
-        await _vector_index.initialize()
+    await open_backends()
 
     session_manager = StreamableHTTPSessionManager(
         app=registry.server,
@@ -2564,9 +2557,7 @@ async def _run_streamable_http() -> None:
     try:
         await server.serve()
     finally:
-        if _vector_index:
-            await _vector_index.shutdown()
-        await _provider.shutdown()
+        await close_backends()
         logger.info("Embedding Streamable HTTP server shut down")
 
 

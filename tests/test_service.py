@@ -759,7 +759,7 @@ def test_the_service_starts_in_a_folder_it_cannot_write_to(tmp_path):
         proc.communicate()
 
 
-@pytest.mark.parametrize("transport", ["resident", "stdio"])
+@pytest.mark.parametrize("transport", ["resident", "stdio", "streamable-http"])
 def test_a_process_whose_index_does_not_open_ends(transport, tmp_path):
     # The index's connection has a thread, which kept the failed process running.
     bad = tmp_path / "bad.db"
@@ -795,6 +795,22 @@ def test_the_stdio_server_ends_with_its_client_when_the_rest_port_is_taken(tmp_p
                 proc.kill()
                 proc.communicate()
     assert proc.returncode == 1 and "error while attempting to bind on address" in log
+
+
+def test_the_streamable_http_server_ends_when_its_port_is_taken(tmp_path):
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = str(taken.getsockname()[1])
+        settings = {"EMBEDDING_MCP_HTTP_HOST": "127.0.0.1", "EMBEDDING_MCP_HTTP_PORT": port}
+        proc = _start(tmp_path, tmp_path, EMBEDDING_TRANSPORT="streamable-http", **settings)
+        try:
+            log = proc.communicate(timeout=20)[1].decode()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+    assert proc.returncode != 0 and "VectorIndex loaded" in log and "error while attempting to bind on address" in log
 
 
 # --- the order it stops in, and what does not apply -----------------------------
