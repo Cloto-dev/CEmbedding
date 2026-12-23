@@ -297,7 +297,9 @@ usual permissions (`chmod 700 ~/.cembedding` closes it to others).
 | `models/` | The model, unless `ONNX_MODEL_DIR` or `MLX_MODEL_DIR` names its directory |
 
 These places do not depend on the folder the service is started in, which is that of
-whichever client came first. A relative path in a setting does, so give absolute ones.
+whichever client came first, with one exception: a model that is only in `data/models` of
+that folder is used from there, and a service started in another folder does not find it.
+A relative path in a setting depends on the start folder too, so give absolute ones.
 
 It serves the REST endpoints only, not MCP. It binds a port of its own choosing
 on `127.0.0.1`, and on `::1` where the machine has it, makes a new token at every
@@ -324,8 +326,7 @@ ONNX_MODEL_DIR=~/.cembedding/models/bge-m3-int8 \
 | `onnx_jina_v5_nano` | `jina-embeddings-v5-text-nano` | `--model jina-v5-nano`, with `--variant` when you set `EMBEDDING_MODEL_VARIANT`. Non-commercial use only |
 | `mlx_bge_m3`, and `auto_bge_m3` where it runs MLX | any: set `MLX_MODEL_DIR` to it | `hf download mlx-community/bge-m3-mlx-fp16 --local-dir <directory>`; `cembedding.download_model` does not fetch this one |
 
-`api_openai` needs no model. An ONNX model that is only in `data/models` of the folder
-the service is started in is used from there.
+`api_openai` needs no model.
 
 It stops once no request has used it for 30 minutes (time the machine spends
 asleep does not count), on `SIGTERM` or `SIGINT`, or when a client asks it to

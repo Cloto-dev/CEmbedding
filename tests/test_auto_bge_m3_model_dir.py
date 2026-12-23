@@ -131,6 +131,26 @@ def test_the_local_service_still_finds_a_model_downloaded_where_it_was_started(m
     assert module.ONNX_MODEL_DIR == os.path.join(own, "models", "bge-m3-int8")
 
 
+def test_the_local_service_finds_a_model_downloaded_under_cloto_project_dir(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    project = tmp_path / "project"
+    _download_into(str(project / BGE_M3_ONNX_DIR))
+    module = _load_server(monkeypatch, "onnx_bge_m3", CLOTO_PROJECT_DIR=str(project))
+    module.move_defaults_to(str(tmp_path / "own"))
+    assert module.ONNX_MODEL_DIR == str(project / BGE_M3_ONNX_DIR)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not delete a process's working directory")
+def test_the_local_service_does_not_need_the_folder_it_was_started_in(monkeypatch, tmp_path):
+    module = _load_server(monkeypatch, "onnx_bge_m3")
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    module.move_defaults_to(str(tmp_path / "own"))
+    assert module.ONNX_MODEL_DIR == str(tmp_path / "own" / "models" / "bge-m3-int8")
+
+
 def test_the_local_service_uses_a_model_folder_the_user_set_as_it_is(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     own = str(tmp_path / "own")

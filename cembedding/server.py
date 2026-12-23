@@ -191,7 +191,7 @@ def move_defaults_to(directory: str) -> None:
         EMBEDDING_INDEX_DB_PATH = os.path.join(directory, "embedding_index.db")
     if EMBEDDING_PROVIDER not in _MODEL_DIRS:
         return
-    default = os.path.abspath(_resolve_model_dir(EMBEDDING_PROVIDER))
+    default = _resolve_model_dir(EMBEDDING_PROVIDER)
     name = os.path.basename(default)
     # CPersona fetches this same int8 graph into a folder it names for it.
     folder = os.path.join(directory, "models", "bge-m3-int8" if name == "bge-m3" else name)
@@ -199,7 +199,8 @@ def move_defaults_to(directory: str) -> None:
     if not os.path.exists(os.path.join(folder, "tokenizer.json")) and os.path.exists(
         os.path.join(default, "tokenizer.json")
     ):
-        folder = default
+        # Only now: a working directory that has been deleted has no absolute path.
+        folder = os.path.abspath(default)
     _MODEL_DIRS[EMBEDDING_PROVIDER] = folder
     if not os.environ.get("ONNX_MODEL_DIR"):
         ONNX_MODEL_DIR = folder

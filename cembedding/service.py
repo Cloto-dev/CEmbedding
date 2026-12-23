@@ -290,13 +290,13 @@ async def serve() -> None:
         raise SystemExit(1)
     liveness = _Liveness(fd)
     server.MODEL_DOWNLOAD_ALLOWED = False
-    server.move_defaults_to(service_dir())
     # SQLite makes the index with the mode the umask leaves, and the directory may
     # have been made by a model download, open to others.
     os.umask(0o077)
     try:
         try:
             with _starting():
+                server.move_defaults_to(service_dir())
                 await server.open_backends()
         except (FileNotFoundError, ImportError):
             raise SystemExit(1) from None  # the message says what is missing

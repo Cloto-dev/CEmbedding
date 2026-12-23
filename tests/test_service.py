@@ -23,7 +23,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from cembedding import __version__, server, service
-from cembedding._vendored_mcp_common import fileperms, resident, service_proof
+from cembedding._vendored_mcp_common import fileperms, listen, resident, service_proof
 
 PORT = 4321
 TOKEN = "the-token"
@@ -548,6 +548,18 @@ async def test_a_start_that_fails_after_the_model_loaded_says_why_and_ends_at_on
     errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
     assert errors == [f"The CEmbedding service cannot start: {failed.value}"]
     assert logged_before_closing[0] and home.closed
+    assert resident.liveness_held(service.alive_path()) is False
+
+
+@pytest.mark.parametrize("failing", [(listen, "loopback"), (server, "move_defaults_to")])
+async def test_whatever_keeps_the_service_from_starting_is_logged(failing, home, monkeypatch, caplog):
+    def fail(*args):
+        raise OSError("no such luck")
+
+    monkeypatch.setattr(*failing, fail)
+    with pytest.raises(OSError, match="no such luck"):
+        await asyncio.wait_for(service.serve(), 5)
+    assert "The CEmbedding service cannot start: no such luck" in caplog.text
     assert resident.liveness_held(service.alive_path()) is False
 
 
