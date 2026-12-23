@@ -1085,6 +1085,7 @@ async def test_a_missing_model_is_answered_with_the_command_that_fetches_it(prov
 
     monkeypatch.setitem(sys.modules, "onnxruntime", types.ModuleType("onnxruntime"))
     monkeypatch.setattr(server, "MODEL_DOWNLOAD_ALLOWED", False)
+    monkeypatch.setattr(server, "EMBEDDING_MODEL_VARIANT", "int8")  # not the downloader's default
     monkeypatch.chdir(tmp_path)
     with pytest.raises(FileNotFoundError) as refused:
         await getattr(server, provider)(os.path.join("models", "mine")).initialize()
@@ -1102,20 +1103,34 @@ async def test_a_missing_model_is_answered_with_the_command_that_fetches_it(prov
     with pytest.raises(SystemExit) as done:
         download_model.main()
     assert done.value.code == 0
-    variant = {"variant": server.EMBEDDING_MODEL_VARIANT} if fetch == "download_jina_v5_nano" else {}
+    variant = {"variant": "int8"} if fetch == "download_jina_v5_nano" else {}
     assert fetched == [(fetch, variant)]
 
 
-@pytest.mark.parametrize(("provider", "model"), [("OnnxMiniLMProvider", "miniml"), ("OnnxBgeM3Provider", "bge-m3")])
-async def test_a_model_the_server_cannot_fetch_is_answered_the_same_way(provider, model, monkeypatch, tmp_path):
-    # Outside the local service, where the downloader itself does not import.
+@pytest.mark.parametrize(
+    ("provider", "graph", "arguments"),
+    [
+        ("OnnxMiniLMProvider", "model.onnx", "--model miniml"),
+        ("OnnxBgeM3Provider", "model.onnx", "--model bge-m3"),
+        ("OnnxJinaV5NanoProvider", "model_quantized.onnx", "--model jina-v5-nano --variant int8"),
+    ],
+)
+async def test_a_model_the_server_cannot_fetch_is_answered_the_same_way(
+    provider, graph, arguments, monkeypatch, tmp_path
+):
+    from cembedding import download_model
+
+    # Outside the local service, where the download itself does not import.
     monkeypatch.setitem(sys.modules, "onnxruntime", types.ModuleType("onnxruntime"))
-    monkeypatch.setitem(sys.modules, "cembedding.download_model", None)
+    monkeypatch.setattr(server, "EMBEDDING_MODEL_VARIANT", "int8")
+    bare = types.ModuleType("cembedding.download_model")
+    bare.JINA_VARIANT_STEMS = download_model.JINA_VARIANT_STEMS  # read before the download is tried
+    monkeypatch.setitem(sys.modules, "cembedding.download_model", bare)
     monkeypatch.chdir(tmp_path)
     with pytest.raises(FileNotFoundError) as refused:
         await getattr(server, provider)("models").initialize()
-    where = os.path.join(os.path.abspath("models"), "model.onnx")
-    command = f"python -m cembedding.download_model --model {model}"
+    where = os.path.join(os.path.abspath("models"), graph)
+    command = f"python -m cembedding.download_model {arguments}"
     assert str(refused.value) == f"ONNX model not found at {where}. Download with: {command}"
 
 

@@ -106,6 +106,14 @@ def test_token_matches_handles_non_ascii_without_raising():
     assert not token_matches("トークン", TOKEN)
 
 
+def test_token_matches_compares_the_bytes_of_a_token_that_is_not_utf8():
+    # As os.environ and aiohttp hand such a byte over.
+    configured = b"token-\xff".decode("utf-8", "surrogateescape")
+    assert token_matches(b"token-\xff".decode("utf-8", "surrogateescape"), configured)
+    for other in (b"token-\xfe", b"token-?", b"token-"):
+        assert not token_matches(other.decode("utf-8", "surrogateescape"), configured), other
+
+
 def test_resolve_auth_token_treats_whitespace_as_unset():
     assert resolve_auth_token({"CEMBEDDING_AUTH_TOKEN": "   "}) == ""
     assert resolve_auth_token({}) == ""
