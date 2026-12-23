@@ -505,6 +505,68 @@ async def test_the_service_stops_under_the_start_lock(home):
     assert resident.load_record(service.record_path()) is None
 
 
+async def test_a_client_that_keeps_the_start_lock_does_not_keep_the_service(home, monkeypatch, caplog):
+    monkeypatch.setattr(service, "STOP_LOCK_WAIT_SECS", 0.3)
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    fd = fileperms.open_lock(service.start_lock_path())
+    try:
+        assert fileperms.try_lock_file(fd)
+        assert (await _stop_asked(f"http://127.0.0.1:{info['port']}", info["token"])).status_code == 200
+        await _stopped(task)
+        assert resident.load_record(service.record_path()) is None
+        assert resident.liveness_held(service.alive_path()) is False
+        assert "the start lock was not taken" in caplog.text
+    finally:
+        os.close(fd)
+
+
+async def test_a_start_that_fails_after_the_model_loaded_says_why_and_ends_at_once(home, monkeypatch, caplog):
+    # The record cannot be written, and the client that started the service holds the
+    # start lock while it waits for it to come up or to end.
+    monkeypatch.setattr(service, "STOP_LOCK_WAIT_SECS", 6.0)
+    os.makedirs(service.record_path())
+    logged_before_closing = []
+    shutdown = home.shutdown
+
+    async def recorded_shutdown():
+        logged_before_closing.append("cannot start: " in caplog.text)
+        await shutdown()
+
+    monkeypatch.setattr(home, "shutdown", recorded_shutdown)
+    fd = fileperms.open_lock(service.start_lock_path())
+    try:
+        assert fileperms.try_lock_file(fd)
+        started = time.monotonic()
+        with pytest.raises(OSError) as failed:
+            await service.serve()
+        assert time.monotonic() - started < 4.0
+    finally:
+        os.close(fd)
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert errors == [f"The CEmbedding service cannot start: {failed.value}"]
+    assert logged_before_closing[0] and home.closed
+    assert resident.liveness_held(service.alive_path()) is False
+
+
+async def test_the_index_is_closed_before_another_service_can_start(home, monkeypatch):
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_ENABLED", True)
+    monkeypatch.setattr(service, "IDLE_SECS", 0.05)
+    held = []
+    shutdown = server.VectorIndex.shutdown
+
+    async def recorded_shutdown(index):
+        if index._db is not None:
+            held.append((resident.liveness_held(service.alive_path()), resident.load_record(service.record_path())))
+        await shutdown(index)
+
+    monkeypatch.setattr(server.VectorIndex, "shutdown", recorded_shutdown)
+    await _stopped(asyncio.create_task(service.serve()))
+    # Closed while no other service could take the liveness lock, with the record gone.
+    assert held == [(True, None)]
+    assert resident.liveness_held(service.alive_path()) is False
+
+
 # --- where the index and the model are -----------------------------------------
 
 

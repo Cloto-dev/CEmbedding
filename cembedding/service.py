@@ -11,7 +11,8 @@ CPersona's local service):
                    (``proof``, ``api``, ``version``).
 ``service.lock``   held while a client finds or starts the service, and by the
                    service while it stops.
-``service.alive``  held by the service for as long as it runs.
+``service.alive``  held by the service from its start until it has stopped serving
+                   and closed its index.
 
 The search index and the model are there too unless a setting says where they are
 (``server.move_defaults_to``), whatever folder the service was started in.
@@ -38,8 +39,10 @@ request before it begins to stop. It stops under the start lock, so that no clie
 finds it between the moment it decides to stop and the moment its record is gone:
 it answers new requests 503, lets the requests in progress finish, their
 answers written, for up to :data:`FINISH_WAIT_SECS`, closes its listeners,
-removes its record and lets go of the liveness lock, and only then lets clients
-look again.
+removes its record, closes its index and lets go of the liveness lock, and only
+then lets clients look again. A model run that outlasts that wait cannot be
+interrupted: the process ends when the run does, and until then it holds its model
+beside that of a service started meanwhile.
 
 An answer still being written counts as use, but not without end: a client that
 has not read its answer within :data:`IDLE_SECS` has its connection closed, so
@@ -259,6 +262,16 @@ class _Liveness:
             self.fd = None
 
 
+@contextlib.contextmanager
+def _starting():
+    """Log why the service does not come up, where the client that started it reads it."""
+    try:
+        yield
+    except Exception as e:
+        logger.error("The CEmbedding service cannot start: %s", e)
+        raise
+
+
 async def serve() -> None:
     """Run the local service until it is unused for :data:`IDLE_SECS`, signalled, or asked to stop."""
     for name in _NOT_APPLIED:
@@ -276,11 +289,10 @@ async def serve() -> None:
     server.move_defaults_to(service_dir())
     try:
         try:
-            await server.open_backends()
-        except (FileNotFoundError, ImportError) as e:
-            # Logged where the client that started the service reads why it did not come up.
-            logger.error("The CEmbedding service cannot start: %s", e)
-            raise SystemExit(1) from None
+            with _starting():
+                await server.open_backends()
+        except (FileNotFoundError, ImportError):
+            raise SystemExit(1) from None  # the message says what is missing
         try:
             await _serve(liveness)
         finally:
@@ -292,7 +304,8 @@ async def serve() -> None:
 async def _serve(liveness: _Liveness) -> None:
     state = State()
     stop = asyncio.Event()
-    socks, _ = listen.loopback()
+    with _starting():
+        socks, _ = listen.loopback()
     port = socks[0].getsockname()[1]
     token = secrets.token_urlsafe(32)
     # _end has already given the requests in progress their time to finish
@@ -301,19 +314,20 @@ async def _serve(liveness: _Liveness) -> None:
     await runner.setup()
     recorded = False
     try:
-        for sock in socks:
-            await web.SockSite(runner, sock).start()
-        resident.write_record(
-            record_path(),
-            {
-                "port": port,
-                "pid": os.getpid(),
-                "token": token,
-                "proof": service_proof.VERSION,
-                "api": API_VERSION,
-                "version": __version__,
-            },
-        )
+        with _starting():
+            for sock in socks:
+                await web.SockSite(runner, sock).start()
+            resident.write_record(
+                record_path(),
+                {
+                    "port": port,
+                    "pid": os.getpid(),
+                    "token": token,
+                    "proof": service_proof.VERSION,
+                    "api": API_VERSION,
+                    "version": __version__,
+                },
+            )
         recorded = True
         logger.info("CEmbedding service ready on 127.0.0.1:%d (pid %d)", port, os.getpid())
         _stop_on_signals(stop)
@@ -343,15 +357,20 @@ async def _finish(state: State) -> None:
 
 async def _end(runner: web.AppRunner, state: State, token: str | None, liveness: _Liveness) -> None:
     """Stop under the start lock: answer 503, let the requests in progress finish,
-    close the listeners, remove the record and let go of the liveness lock, so that
-    a client that looks next starts a new service rather than finding this one on
-    its way out."""
-    lock = resident.start_lock(start_lock_path(), STOP_LOCK_WAIT_SECS)
+    close the listeners, remove the record, close the index and let go of the
+    liveness lock, so that a client that looks next starts a new service rather than
+    finding this one on its way out.
+
+    Without a ``token`` there is no record: no client can have found this service,
+    and the one that started it may be holding the lock while it waits for it to
+    come up or to end, so the lock is not waited for."""
+    lock = resident.start_lock(start_lock_path(), STOP_LOCK_WAIT_SECS if token is not None else 0.0)
     try:
         await asyncio.to_thread(lock.__enter__)
         held = True
     except OSError as e:
-        logger.warning("the start lock was not taken (%s); stopping without it", e)
+        if token is not None:
+            logger.warning("the start lock was not taken (%s); stopping without it", e)
         held = False
     try:
         state.stopping = True
@@ -362,7 +381,11 @@ async def _end(runner: web.AppRunner, state: State, token: str | None, liveness:
                 resident.withdraw_record(record_path(), token)
             except (resident.UnusableRecord, OSError) as e:
                 logger.warning("the service record %s was not removed: %s", record_path(), e)
-        liveness.release()
+        try:
+            # Before another service can start and open the same index.
+            await server.close_backends()
+        finally:
+            liveness.release()
     finally:
         if held:
             lock.__exit__(None, None, None)
