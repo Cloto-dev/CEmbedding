@@ -31,8 +31,9 @@ Request:  { "texts": ["string", ...] }                 # non-empty array, max 10
 Response: { "embeddings": [[float, ...], ...], "dimensions": <int> }
 ```
 
-The REST endpoints read a request body of up to 16 MiB: 100 texts of 16,000 characters
-fit, as UTF-8 in any language. A larger body is answered `413`.
+One request may carry up to 100 texts and 1,600,000 characters in all (100 texts of 16,000
+characters), in a body of up to 16 MiB. More characters or a larger body are answered `413`.
+Reading that much text can take several hundred MiB of memory for each request in progress.
 
 ### Where the vector stops seeing a text
 

@@ -957,6 +957,31 @@ async def test_a_body_over_the_limit_is_refused_by_its_size(which, home, monkeyp
         assert await answer.json() == {"error": "Request body exceeds limit (max 16 MiB)"}
 
 
+@BOTH_SERVERS
+async def test_a_request_with_more_text_than_a_whole_batch_is_refused(which, home, monkeypatch):
+    # Far below the body limit, which does not bound the memory a tokenizer takes.
+    monkeypatch.setattr(server, "_provider", home)
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_ENABLED", True)
+    index = mock.Mock(index=mock.AsyncMock(return_value=1), search=mock.AsyncMock(return_value=[]))
+    monkeypatch.setattr(server, "_vector_index", index)
+    half = "a" * 800_000
+    bodies = {
+        "/embed": lambda rest: {"texts": [half, rest]},
+        "/count_tokens": lambda rest: {"texts": [half, rest]},
+        "/index": lambda rest: {"items": [{"id": "a", "text": half}, {"id": "b", "text": rest}]},
+        "/search": lambda rest: {"query": half + rest},
+    }
+    async with TestClient(TestServer(_rest_app(which))) as client:
+        for path, body in bodies.items():
+            answer = await client.post(path, json=body(half), headers=_headers())
+            assert answer.status == 200, (path, await answer.text())
+            answer = await client.post(path, json=body(half + "a"), headers=_headers())
+            assert (answer.status, await answer.json()) == (
+                413,
+                {"error": "Text exceeds limit (max 1600000 characters in one request)"},
+            ), path
+
+
 async def test_every_route_with_a_body_tells_one_too_large_from_one_that_is_not_json(home, monkeypatch):
     monkeypatch.setattr(server, "_provider", home)
     monkeypatch.setattr(server, "_vector_index", object())

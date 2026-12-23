@@ -2008,6 +2008,13 @@ _provider: EmbeddingProvider | None = None
 #: escaped.
 MAX_BODY_BYTES = 16 * 1024 * 1024
 
+#: The most text one request may carry: 100 texts of 16,000 characters. The body
+#: limit does not bound the work, as those are 1.5 MiB in English and 9.2 MiB as
+#: escaped Japanese, and a tokenizer keeps some 200 times the size of an English
+#: text while it reads it: 15 MiB of English took 3 GB more.
+MAX_TEXTS = 100
+MAX_TEXT_CHARS = MAX_TEXTS * 16_000
+
 
 async def _json_body(request: web.Request):
     """The request's JSON body, or the answer that refuses it."""
@@ -2019,6 +2026,17 @@ async def _json_body(request: web.Request):
         )
     except Exception:
         return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+
+def _too_much(texts: list) -> web.Response | None:
+    """The answer that refuses more text than one request may carry, or None."""
+    if len(texts) > MAX_TEXTS:
+        return web.json_response({"error": f"Batch size exceeds limit (max {MAX_TEXTS})"}, status=400)
+    if sum(len(t) for t in texts if isinstance(t, str)) > MAX_TEXT_CHARS:
+        return web.json_response(
+            {"error": f"Text exceeds limit (max {MAX_TEXT_CHARS} characters in one request)"}, status=413
+        )
+    return None
 
 
 async def handle_embed(request: web.Request) -> web.Response:
@@ -2037,9 +2055,9 @@ async def handle_embed(request: web.Request) -> web.Response:
             status=400,
         )
 
-    # Limit batch size to prevent OOM
-    if len(texts) > 100:
-        return web.json_response({"error": "Batch size exceeds limit (max 100)"}, status=400)
+    refused = _too_much(texts)
+    if refused is not None:
+        return refused
 
     token_info = body.get("token_info", False)
     if not isinstance(token_info, bool):
@@ -2083,8 +2101,9 @@ async def handle_count_tokens(request: web.Request) -> web.Response:
             {"error": "'texts' must be a non-empty array of strings"},
             status=400,
         )
-    if len(texts) > 100:
-        return web.json_response({"error": "Batch size exceeds limit (max 100)"}, status=400)
+    refused = _too_much(texts)
+    if refused is not None:
+        return refused
 
     try:
         return web.json_response({"token_info": await _count_tokens(texts)})
@@ -2123,8 +2142,9 @@ async def handle_index(request: web.Request) -> web.Response:
     items = body.get("items")
     if not isinstance(items, list) or not items:
         return web.json_response({"error": "'items' must be a non-empty array"}, status=400)
-    if len(items) > 100:
-        return web.json_response({"error": "Batch size exceeds limit (max 100)"}, status=400)
+    refused = _too_much([item.get("text") if isinstance(item, dict) else None for item in items])
+    if refused is not None:
+        return refused
 
     for item in items:
         if not isinstance(item, dict) or "id" not in item or "text" not in item:
@@ -2151,6 +2171,9 @@ async def handle_search(request: web.Request) -> web.Response:
     query = body.get("query")
     if not isinstance(query, str) or not query.strip():
         return web.json_response({"error": "'query' must be a non-empty string"}, status=400)
+    refused = _too_much([query])
+    if refused is not None:
+        return refused
 
     limit = min(int(body.get("limit", 10)), 500)
     min_similarity = float(body.get("min_similarity", 0.3))
