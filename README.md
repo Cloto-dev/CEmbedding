@@ -348,7 +348,24 @@ seconds for the lock.
 
 ## Use with CPersona
 
-Run this server, then tell CPersona to use it:
+A CPersona release that has the `cpersona embedding` command runs this server by
+itself. It needs two things:
+
+- the `cembedding` package with its `onnx` extra, installed in the environment CPersona
+  runs in: `uvx --with "cembedding[onnx]" cpersona`, or `pip install "cembedding[onnx]"`
+  beside a `pip install cpersona`;
+- your agreement to the model: `cpersona embedding install` says what it fetches
+  (bge-m3, about 0.6 GB), asks, and fetches it.
+
+CPersona then finds [the local service](#run-it-as-a-local-service), or starts it, when it
+needs a vector. There is nothing to run and nothing to set. Setting
+`CPERSONA_EMBEDDING_MODE` or `CPERSONA_EMBEDDING_URL` by hand switches this off, and so does
+`CPERSONA_VECTOR_SEARCH_MODE=remote`. CPersona's
+[embedding server page](https://github.com/Cloto-dev/CPersona/blob/master/docs/embedding-server.md)
+has the details.
+
+With an earlier CPersona, another model, or a server you run yourself, run this server and
+tell CPersona to use it:
 
 ```bash
 # CPersona MCP config env

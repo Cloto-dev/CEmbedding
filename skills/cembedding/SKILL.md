@@ -41,7 +41,16 @@ also exposes an MCP (stdio) surface and an optional persistent vector index
 
 ## Setup
 
-**Prerequisites:** Python 3.10+.
+**Prerequisites:** Python 3.10+ (on an Intel Mac 3.13 or older, for on-device ONNX).
+
+**First, for CPersona alone:** a CPersona release that has the `cpersona embedding`
+command starts this server by itself, as a local service. Install `cembedding[onnx]`
+beside CPersona (`uvx --with "cembedding[onnx]" cpersona`, or `pip install
+"cembedding[onnx]"` where `cpersona` is installed) and have the user run `cpersona
+embedding install`, which asks before it fetches bge-m3. Then stop here: nothing has to
+be run or set, and setting `CPERSONA_EMBEDDING_MODE` or `CPERSONA_EMBEDDING_URL` by hand
+switches it off. The steps below are for an earlier CPersona, another model, another
+client, or a server the user wants to run themselves.
 
 ### 1. Download a model and run the server (on-device ONNX)
 
@@ -49,20 +58,23 @@ The one-command path (needs [uv](https://docs.astral.sh/uv/)); run both
 commands from the same directory — the model lands in `./data/models`:
 
 ```bash
-uvx --from "cembedding[onnx]" cembedding-download-model --model jina-v5-nano
-EMBEDDING_PROVIDER=onnx_jina_v5_nano uvx --from "cembedding[onnx]" cembedding
+uvx --from "cembedding[onnx]" cembedding-download-model --model bge-m3
+EMBEDDING_PROVIDER=onnx_bge_m3 uvx --from "cembedding[onnx]" cembedding
 ```
 
 Or on PATH: `pip install "cembedding[onnx]"`, then `cembedding-download-model
---model jina-v5-nano` and `EMBEDDING_PROVIDER=onnx_jina_v5_nano cembedding`.
+--model bge-m3` and `EMBEDDING_PROVIDER=onnx_bge_m3 cembedding`.
 From source: `git clone https://github.com/Cloto-dev/CEmbedding.git`,
 `pip install ".[onnx]"`, `python -m cembedding.download_model --model
-jina-v5-nano`, run with `EMBEDDING_PROVIDER=onnx_jina_v5_nano python -m cembedding`.
+bge-m3`, run with `EMBEDDING_PROVIDER=onnx_bge_m3 python -m cembedding`.
 
-Model choice: `jina-v5-nano` (768d) is what CPersona is tuned and benchmarked
-against — default to it. `bge-m3` is larger/multilingual, `miniml` is the
-smallest (384d). For an OpenAI-compatible API instead of on-device, use
-`EMBEDDING_PROVIDER=api_openai` with `EMBEDDING_API_KEY` (no model download).
+Model choice: `bge-m3` (1024d, multilingual, MIT) is the recommended model —
+default to it, for CPersona too. `miniml` is the smallest (384d, English only).
+`jina-v5-nano` (768d) is licensed CC BY-NC 4.0, for non-commercial use only: say so
+before you offer it. A store keeps the model it was filled with, so do not move an
+existing jina-v5-nano store without asking. For an OpenAI-compatible API instead of
+on-device, use `EMBEDDING_PROVIDER=api_openai` with `EMBEDDING_API_KEY` (no model
+download).
 
 > **Trap:** the provider **defaults to `api_openai`** — running with no
 > `EMBEDDING_PROVIDER` and no `EMBEDDING_API_KEY` fails. On-device users must
@@ -113,7 +125,7 @@ here, `AGENTS.md` on Codex and Cursor):
   already exists, replace everything between the markers; never touch
   content outside them.
 - Substitute `<PROVIDER>` and `<RUN_COMMAND>` with the values chosen above
-  (e.g. `onnx_jina_v5_nano` and `uvx --from "cembedding[onnx]" cembedding`),
+  (e.g. `onnx_bge_m3` and `uvx --from "cembedding[onnx]" cembedding`),
   and the port if not 8401.
 
 ```markdown
@@ -140,9 +152,10 @@ Details, setup, and troubleshooting: the `cembedding` skill.
 
 ## Operations
 
-- **Providers** (`EMBEDDING_PROVIDER`): `onnx_jina_v5_nano` / `onnx_bge_m3` /
-  `onnx_miniml` (local CPU), `mlx_bge_m3` (Apple Silicon, `pip install
-  ".[mlx]"`), `api_openai` (needs `EMBEDDING_API_KEY`, optional
+- **Providers** (`EMBEDDING_PROVIDER`): `onnx_bge_m3` / `onnx_miniml` /
+  `onnx_jina_v5_nano` (non-commercial use only) on the local CPU, `mlx_bge_m3`
+  (Apple Silicon, `pip install "cembedding[mlx]"`), `auto_bge_m3` (MLX where it
+  can, else ONNX), `api_openai` (needs `EMBEDDING_API_KEY`, optional
   `EMBEDDING_API_URL` / `EMBEDDING_MODEL`).
 - **Key env:** `EMBEDDING_HTTP_PORT` (default 8401),
   `EMBEDDING_INDEX_ENABLED` / `EMBEDDING_INDEX_DB_PATH` (persistent vector
@@ -163,7 +176,8 @@ Details, setup, and troubleshooting: the `cembedding` skill.
 - **Model not found** — `cembedding-download-model` writes to `./data/models`
   relative to the **current directory**; run the server from the same
   directory or set `ONNX_MODEL_DIR`.
-- **CPersona recall degraded** — verify liveness with the curl above, confirm
-  CPersona's `CPERSONA_EMBEDDING_URL` points at this host/port, then recall
-  again. If the model/dimension changed, run CPersona's
-  `calibrate_threshold`.
+- **CPersona recall degraded** — with a URL configured, verify liveness with the
+  curl above, confirm CPersona's `CPERSONA_EMBEDDING_URL` points at this
+  host/port, then recall again. Where CPersona runs the server itself there is no
+  URL: read `~/.cembedding/service.log`. If the model/dimension changed, run
+  CPersona's `calibrate_threshold`.
