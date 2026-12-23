@@ -165,7 +165,7 @@ Set `EMBEDDING_PROVIDER`:
 | `onnx_bge_m3` | bge-m3, int8 ONNX ([Xenova/bge-m3](https://huggingface.co/Xenova/bge-m3), ~550 MB, 1024d) | Local CPU, multilingual, MIT. Recommended |
 | `onnx_jina_v5_nano` | jina-embeddings-v5-text-nano-retrieval (~212M params in the fp32 ONNX graph, 768d) | Local CPU. Licensed [CC BY-NC 4.0](https://huggingface.co/jinaai/jina-embeddings-v5-text-nano-retrieval): non-commercial use only |
 | `onnx_miniml` | all-MiniLM-L6-v2 (22M, 384d) | Local CPU, smallest, English only, Apache 2.0 |
-| `mlx_bge_m3` | bge-m3 (MLX) | Apple Silicon only — `pip install ".[mlx]"` |
+| `mlx_bge_m3` | bge-m3 (MLX) | Apple Silicon only — `pip install "cembedding[mlx]"` |
 | `auto_bge_m3` | bge-m3 | Auto-selects MLX on Apple Silicon, ONNX elsewhere. MLX runs fp16, so its vectors differ from `onnx_bge_m3`'s: keep one store on one of the two |
 | `api_openai` | provider's model | OpenAI-compatible API; needs `EMBEDDING_API_KEY` (+ optional `EMBEDDING_API_URL`, `EMBEDDING_MODEL`) |
 

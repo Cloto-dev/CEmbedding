@@ -161,10 +161,11 @@ _default_model_dir = _MODEL_DIRS.get(EMBEDDING_PROVIDER, "data/models/all-MiniLM
 MODEL_DOWNLOAD_ALLOWED = True
 
 
-def _no_download(what: str, path: str, command: str) -> FileNotFoundError:
-    """The error a provider raises for a missing model it may not fetch."""
+def _no_download(what: str, model_dir: str, arguments: str) -> FileNotFoundError:
+    """The error an ONNX provider raises for a missing model it may not fetch."""
     return FileNotFoundError(
-        f"{what} not found at {path}, and the local service does not download models. Download with: {command}"
+        f"{what} not found at {os.path.abspath(model_dir)}, and the local service does not download models. "
+        f"With ONNX_MODEL_DIR set to that folder, run: python -m cembedding.download_model {arguments}"
     )
 
 
@@ -707,10 +708,7 @@ class OnnxMiniLMProvider(EmbeddingProvider):
             import onnxruntime  # noqa: F401  # availability check; the session is built by _create_ort_session
             from tokenizers import Tokenizer
         except ImportError:
-            raise ImportError(
-                "onnx_miniml provider requires: uv pip install onnxruntime tokenizers\n"
-                "Or: uv pip install cloto-mcp-embedding[onnx]"
-            )
+            raise ImportError('onnx_miniml provider requires: uv pip install "cembedding[onnx]"')
 
         model_path = os.path.join(self._model_dir, "model.onnx")
         tokenizer_path = os.path.join(self._model_dir, "tokenizer.json")
@@ -718,7 +716,7 @@ class OnnxMiniLMProvider(EmbeddingProvider):
         # Auto-download model if missing
         if not os.path.exists(model_path) or not os.path.exists(tokenizer_path):
             if not MODEL_DOWNLOAD_ALLOWED:
-                raise _no_download("ONNX model", self._model_dir, "python -m cembedding.download_model")
+                raise _no_download("MiniLM ONNX model", self._model_dir, "--model miniml")
             logger.info("ONNX model not found, downloading automatically...")
             try:
                 from cembedding.download_model import download
@@ -727,7 +725,8 @@ class OnnxMiniLMProvider(EmbeddingProvider):
                     raise FileNotFoundError(f"Failed to download ONNX model to {self._model_dir}")
             except ImportError:
                 raise FileNotFoundError(
-                    f"ONNX model not found at {model_path}. Download with: python -m cembedding.download_model"
+                    f"ONNX model not found at {os.path.abspath(model_path)}. "
+                    f"Download with: python -m cembedding.download_model --model miniml"
                 )
 
         providers = _select_ort_providers()
@@ -916,11 +915,15 @@ class MlxBgeM3Provider(EmbeddingProvider):
     async def initialize(self) -> None:
         if not MODEL_DOWNLOAD_ALLOWED and not os.path.isdir(self._model_path):
             # A repository name, which the loader would fetch from the Hub.
-            raise _no_download("MLX model", self._model_path, "set MLX_MODEL_DIR to a downloaded model directory")
+            raise FileNotFoundError(
+                f"{self._model_path} is not a folder on this computer, and the local service does not download "
+                f"models. cembedding.download_model does not fetch the MLX model: get it with `hf download "
+                f"{MLX_BGE_M3_REPO} --local-dir <folder>` and set MLX_MODEL_DIR to that folder"
+            )
         try:
             from mlx_embeddings.utils import load as mlx_load
         except ImportError:
-            raise ImportError("mlx_bge_m3 requires: uv pip install mlx-embeddings")
+            raise ImportError('mlx_bge_m3 provider requires: uv pip install "cembedding[mlx]"')
 
         self._model, self._tokenizer = await asyncio.get_event_loop().run_in_executor(None, mlx_load, self._model_path)
         logger.info("MLX BGE-M3 provider initialized (path=%s)", self._model_path)
@@ -997,7 +1000,7 @@ class OnnxBgeM3Provider(EmbeddingProvider):
             import onnxruntime  # noqa: F401
             from tokenizers import Tokenizer
         except ImportError:
-            raise ImportError("onnx_bge_m3 provider requires: uv pip install onnxruntime tokenizers")
+            raise ImportError('onnx_bge_m3 provider requires: uv pip install "cembedding[onnx]"')
 
         model_dir_abs = os.path.abspath(self._model_dir)
         model_path = os.path.join(model_dir_abs, "model.onnx")
@@ -1005,9 +1008,7 @@ class OnnxBgeM3Provider(EmbeddingProvider):
 
         if not os.path.exists(model_path) or not os.path.exists(tokenizer_path):
             if not MODEL_DOWNLOAD_ALLOWED:
-                raise _no_download(
-                    "BGE-M3 ONNX model", model_dir_abs, "python -m cembedding.download_model --model bge-m3"
-                )
+                raise _no_download("BGE-M3 ONNX model", self._model_dir, "--model bge-m3")
             logger.info("BGE-M3 ONNX model not found, downloading...")
             try:
                 from cembedding.download_model import download_bge_m3
@@ -1107,10 +1108,7 @@ class OnnxJinaV5NanoProvider(EmbeddingProvider):
             import onnxruntime  # noqa: F401  # availability check — session is created in _create_session_with_fallback
             from tokenizers import Tokenizer
         except ImportError:
-            raise ImportError(
-                "onnx_jina_v5_nano provider requires: uv pip install onnxruntime tokenizers\n"
-                "Or: uv pip install cloto-mcp-embedding[onnx]"
-            )
+            raise ImportError('onnx_jina_v5_nano provider requires: uv pip install "cembedding[onnx]"')
 
         from cembedding.download_model import JINA_VARIANT_STEMS
 
@@ -1123,7 +1121,7 @@ class OnnxJinaV5NanoProvider(EmbeddingProvider):
                 raise _no_download(
                     f"Jina-v5-nano ONNX model ({EMBEDDING_MODEL_VARIANT})",
                     self._model_dir,
-                    f"python -m cembedding.download_model --model jina-v5-nano --variant {EMBEDDING_MODEL_VARIANT}",
+                    f"--model jina-v5-nano --variant {EMBEDDING_MODEL_VARIANT}",
                 )
             logger.info("Jina-v5-nano ONNX model (%s) not found, downloading...", EMBEDDING_MODEL_VARIANT)
             try:
@@ -1133,7 +1131,7 @@ class OnnxJinaV5NanoProvider(EmbeddingProvider):
                     raise FileNotFoundError(f"Failed to download model to {self._model_dir}")
             except ImportError:
                 raise FileNotFoundError(
-                    f"ONNX model not found at {model_path}. Download with: "
+                    f"ONNX model not found at {os.path.abspath(model_path)}. Download with: "
                     f"python -m cembedding.download_model --model jina-v5-nano --variant {EMBEDDING_MODEL_VARIANT}"
                 )
 

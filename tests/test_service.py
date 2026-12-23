@@ -743,6 +743,58 @@ async def test_an_onnx_provider_fetches_a_missing_model_only_where_that_is_allow
     assert fetched == [] and str(tmp_path) in str(refused.value)
 
 
+@pytest.mark.parametrize(("provider", "fetch"), ONNX_PROVIDERS)
+async def test_a_missing_model_is_answered_with_the_command_that_fetches_it(provider, fetch, monkeypatch, tmp_path):
+    from cembedding import download_model
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", types.ModuleType("onnxruntime"))
+    monkeypatch.setattr(server, "MODEL_DOWNLOAD_ALLOWED", False)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(FileNotFoundError) as refused:
+        await getattr(server, provider)(os.path.join("models", "mine")).initialize()
+    message = str(refused.value)
+    # The folder is named in full: the reader is not in the folder the service was started in.
+    assert f"not found at {os.path.abspath(os.path.join('models', 'mine'))}," in message
+    assert "With ONNX_MODEL_DIR set to that folder, run: " in message
+    # The command, given to the downloader, fetches this provider's model.
+    command, _, arguments = message.partition("run: ")[2].partition("cembedding.download_model ")
+    assert command == "python -m "
+    fetched = []
+    for name in dict(ONNX_PROVIDERS).values():
+        monkeypatch.setattr(download_model, name, lambda name=name, **kwargs: fetched.append((name, kwargs)) or True)
+    monkeypatch.setattr(sys, "argv", ["download_model", *arguments.split()])
+    with pytest.raises(SystemExit) as done:
+        download_model.main()
+    assert done.value.code == 0
+    variant = {"variant": server.EMBEDDING_MODEL_VARIANT} if fetch == "download_jina_v5_nano" else {}
+    assert fetched == [(fetch, variant)]
+
+
+@pytest.mark.parametrize(("provider", "model"), [("OnnxMiniLMProvider", "miniml"), ("OnnxBgeM3Provider", "bge-m3")])
+async def test_a_model_the_server_cannot_fetch_is_answered_the_same_way(provider, model, monkeypatch, tmp_path):
+    # Outside the local service, where the downloader itself does not import.
+    monkeypatch.setitem(sys.modules, "onnxruntime", types.ModuleType("onnxruntime"))
+    monkeypatch.setitem(sys.modules, "cembedding.download_model", None)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(FileNotFoundError) as refused:
+        await getattr(server, provider)("models").initialize()
+    where = os.path.join(os.path.abspath("models"), "model.onnx")
+    command = f"python -m cembedding.download_model --model {model}"
+    assert str(refused.value) == f"ONNX model not found at {where}. Download with: {command}"
+
+
+@pytest.mark.parametrize(
+    ("provider", "missing", "extra"),
+    [(name, "onnxruntime", "onnx") for name, _ in ONNX_PROVIDERS] + [("MlxBgeM3Provider", "mlx_embeddings", "mlx")],
+)
+async def test_a_missing_package_is_answered_with_the_extra_that_installs_it(provider, missing, extra, monkeypatch):
+    monkeypatch.setitem(sys.modules, missing, None)
+    with pytest.raises(ImportError) as refused:
+        await getattr(server, provider)("anywhere").initialize()
+    # One line, which a client reads out of the log, and nothing else to install.
+    assert re.fullmatch(rf'\w+ provider requires: uv pip install "cembedding\[{extra}\]"', str(refused.value))
+
+
 async def test_the_mlx_provider_loads_only_a_directory_where_fetching_is_not_allowed(monkeypatch, tmp_path):
     loaded = []
     utils = types.ModuleType("mlx_embeddings.utils")
@@ -754,6 +806,9 @@ async def test_the_mlx_provider_loads_only_a_directory_where_fetching_is_not_all
     with pytest.raises(FileNotFoundError, match="does not download models"):
         await server.MlxBgeM3Provider(server.MLX_BGE_M3_REPO).initialize()
     assert loaded == []
+    # There is no download of this server's for it, so the message names another.
+    with pytest.raises(FileNotFoundError, match=r"`hf download .* and set MLX_MODEL_DIR to that folder"):
+        await server.MlxBgeM3Provider(str(tmp_path / "absent")).initialize()
     await server.MlxBgeM3Provider(str(tmp_path)).initialize()
     assert loaded == [str(tmp_path)]
     monkeypatch.setattr(server, "MODEL_DOWNLOAD_ALLOWED", True)
