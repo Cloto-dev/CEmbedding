@@ -26,7 +26,7 @@ import numpy as np
 from aiohttp import web
 from mcp.server.stdio import stdio_server
 
-from cembedding import sidecar
+from cembedding import __version__, sidecar
 from cembedding._vendored_mcp_common.mcp_utils import ToolRegistry
 from cembedding.auth import (
     BearerTokenMiddleware,
@@ -2214,7 +2214,7 @@ async def run_http_server(port: int, host: str | None = None) -> None:
 # MCP Server
 # ============================================================
 
-registry = ToolRegistry("cloto-mcp-embedding")
+registry = ToolRegistry("cloto-mcp-embedding", version=__version__)
 
 
 @registry.tool(

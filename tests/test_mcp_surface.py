@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from cembedding import server
+from cembedding import __version__, server
 from cembedding._vendored_mcp_common.mcp_utils import ToolRegistry
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,6 +37,7 @@ async def test_the_server_names_itself_and_sends_no_instructions():
     async with create_connected_server_and_client_session(server.registry.server) as client:
         init = await client.initialize()
     assert init.serverInfo.name == "cloto-mcp-embedding"
+    assert init.serverInfo.version == __version__  # not the SDK's
     assert init.instructions is None
 
 
