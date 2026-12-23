@@ -188,8 +188,13 @@ def home(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "create_provider", lambda: provider)
     monkeypatch.setattr(service, "IDLE_SECS", 3600.0)
     monkeypatch.setattr(service, "IDLE_CHECK_SECS", 0.02)
-    # serve() turns downloading off for the rest of the process; put it back after.
+    # serve() turns downloading off and moves the defaults for the rest of the
+    # process; put them back after.
     monkeypatch.setattr(server, "MODEL_DOWNLOAD_ALLOWED", True)
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_DB_PATH", server.EMBEDDING_INDEX_DB_PATH)
+    monkeypatch.setattr(server, "ONNX_MODEL_DIR", server.ONNX_MODEL_DIR)
+    monkeypatch.setattr(server, "_MODEL_DIRS", dict(server._MODEL_DIRS))
+    monkeypatch.setattr(server, "_vector_index", None)
     return provider
 
 
@@ -500,6 +505,47 @@ async def test_the_service_stops_under_the_start_lock(home):
     assert resident.load_record(service.record_path()) is None
 
 
+# --- where the index and the model are -----------------------------------------
+
+
+async def _asked(info, path, body):
+    async with httpx.AsyncClient(transport=service_proof.AsyncProvingTransport(info["token"]), trust_env=False) as c:
+        auth = {"Authorization": f"Bearer {info['token']}"}
+        answer = await c.post(f"http://127.0.0.1:{info['port']}{path}", json=body, headers=auth)
+    assert answer.status_code == 200, answer.text
+    return answer.json()
+
+
+async def test_the_index_does_not_depend_on_the_folder_the_service_is_started_in(home, monkeypatch, tmp_path):
+    monkeypatch.delenv("EMBEDDING_INDEX_DB_PATH", raising=False)
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_ENABLED", True)
+    found = []
+    for folder in ("a", "b"):
+        (tmp_path / folder).mkdir()
+        monkeypatch.chdir(tmp_path / folder)
+        task = asyncio.create_task(service.serve())
+        info = await _record(task)
+        if folder == "a":
+            await _asked(info, "/index", {"items": [{"id": "x", "text": "ab"}]})
+        found.append([hit["id"] for hit in (await _asked(info, "/search", {"query": "ab"}))["results"]])
+        assert (await _stop_asked(f"http://127.0.0.1:{info['port']}", info["token"])).status_code == 200
+        await _stopped(task)
+        assert os.listdir(tmp_path / folder) == []
+    assert found == [["x"], ["x"]]
+    assert os.path.exists(os.path.join(service.service_dir(), "embedding_index.db"))
+
+
+async def test_an_index_path_the_user_set_is_used_as_it_is(home, monkeypatch, tmp_path):
+    monkeypatch.setenv("EMBEDDING_INDEX_DB_PATH", "mine/index.db")
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_DB_PATH", "mine/index.db")  # as read at import
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_ENABLED", True)
+    monkeypatch.setattr(service, "IDLE_SECS", 0.05)
+    monkeypatch.chdir(tmp_path)
+    await _stopped(asyncio.create_task(service.serve()))
+    assert (tmp_path / "mine" / "index.db").exists()
+    assert not os.path.exists(os.path.join(service.service_dir(), "embedding_index.db"))
+
+
 # --- a real process ------------------------------------------------------------
 
 
@@ -566,6 +612,49 @@ def test_a_started_process_stops_when_asked(tmp_path):
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+def _start(home, cwd, **settings):
+    """A server process of this test's own, in its own home directory."""
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "EMBEDDING_PROVIDER": "api_openai",
+        "EMBEDDING_API_KEY": "unused",
+        **settings,
+    }
+    if os.name == "nt":
+        env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(service.__file__)))
+    return subprocess.Popen(
+        [sys.executable, "-m", "cembedding"],
+        env={**env, "PYTHONPATH": root},
+        cwd=cwd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a folder this user cannot write to")
+def test_the_service_starts_in_a_folder_it_cannot_write_to(tmp_path):
+    cwd = tmp_path / "read-only"
+    cwd.mkdir(mode=0o500)
+    proc = _start(tmp_path, cwd, EMBEDDING_TRANSPORT="resident")
+    try:
+        deadline = time.monotonic() + 30
+        while resident.load_record(str(tmp_path / ".cembedding" / "service.json")) is None:
+            assert proc.poll() is None, proc.stderr.read().decode()
+            assert time.monotonic() < deadline, "the process did not record itself"
+            time.sleep(0.05)
+        assert (tmp_path / ".cembedding" / "embedding_index.db").exists()
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=15) == 0, proc.stderr.read().decode()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
 
 
 # --- the order it stops in, and what does not apply -----------------------------

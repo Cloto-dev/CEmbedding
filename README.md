@@ -196,13 +196,14 @@ Vectors already indexed with one precision stay usable with another (the mixed-p
 | `EMBEDDING_HTTP_PORT` | `8401` | HTTP port for `/embed` |
 | `EMBEDDING_HTTP_HOST` | `127.0.0.1` | Address `/embed` binds to. Loopback is right for a single host; a container has to bind an address its peers can reach (see [Run it in a container](#run-it-in-a-container)). Moving it decides nothing about who may call — a token does |
 | `EMBEDDING_INDEX_ENABLED` | `true` | Enable the persistent vector index endpoints (`/index`, `/search`, `/remove`, `/purge`) |
-| `EMBEDDING_INDEX_DB_PATH` | `data/embedding_index.db` | SQLite file backing the vector index |
+| `EMBEDDING_INDEX_DB_PATH` | `data/embedding_index.db` | SQLite file backing the vector index. The default is under the current directory; the local service's is `~/.cembedding/embedding_index.db` |
 | `EMBEDDING_SEARCH_BACKEND` | `numpy` | `/search` matmul backend. `numpy` (Accelerate BLAS) or `mlx` (Apple-GPU resident matrix; falls back to numpy when mlx is absent) |
 | `EMBEDDING_SIDECAR` | `auto` | Startup source for the resident vectors: `auto` uses the sidecar file (see below), `off` always reads them from SQLite |
 | `EMBEDDING_SIDECAR_PATH` | `<index db>.sidecar` | Where the sidecar file lives |
 | `EMBEDDING_SIDECAR_MIN_ROWS` | `10000` | Smallest corpus that gets a sidecar; below it the in-memory index is cheap enough that a file adds nothing |
 | `EMBEDDING_SIDECAR_MAX_TAIL` | `0.25` | Rebuild when the rows written since the last build exceed this fraction of the rows in the file |
-| `ONNX_MODEL_DIR` | (auto) | Override the model directory for ONNX providers |
+| `ONNX_MODEL_DIR` | (auto) | Override the model directory for ONNX providers. The default is under `data/models` in the current directory; the local service's is under `~/.cembedding/models` |
+| `MLX_MODEL_DIR` | — | Directory holding the MLX model, for `mlx_bge_m3` and for `auto_bge_m3` on Apple Silicon. Unset, the model is fetched from Hugging Face on first use, except by the local service |
 | `ONNX_EP_PREFERENCE` | (auto) | ONNX execution providers, comma-separated. Empty = auto (DirectML on Windows, CUDA or ROCm when that onnxruntime build is installed, else CPU; CPU always ensured). CoreML is never picked automatically, because on models without fixed input shapes it can hang mid-run and stall every queued request; set `CoreMLExecutionProvider` to use it on macOS |
 | `ONNX_MAX_SEQ_LEN` | `2048` | Max tokenization length (1–8192; MiniLM clamped to 512 internally) |
 | `EMBEDDING_MODEL_VARIANT` | `fp32` | Precision of jina-v5-nano to load: `fp32` / `fp16` / `int8` (downloaded on first use). See [Model precision](#model-precision) before changing it |

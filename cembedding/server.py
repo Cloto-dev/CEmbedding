@@ -177,6 +177,34 @@ if not ONNX_MODEL_DIR:
         ONNX_MODEL_DIR = _default_model_dir
 
 
+def move_defaults_to(directory: str) -> None:
+    """Move the defaults that are relative to the working directory into ``directory``.
+
+    For the local service (cembedding/service.py), whose working directory is that
+    of whichever client started it: the next client to start it would find another
+    index, or no model. A path the user set is used as it is. A model that is only
+    where the default pointed, as after a download into ``data/models`` of the
+    working directory, is still used from there.
+    """
+    global EMBEDDING_INDEX_DB_PATH, ONNX_MODEL_DIR
+    if not os.environ.get("EMBEDDING_INDEX_DB_PATH"):
+        EMBEDDING_INDEX_DB_PATH = os.path.join(directory, "embedding_index.db")
+    if EMBEDDING_PROVIDER not in _MODEL_DIRS:
+        return
+    default = os.path.abspath(_resolve_model_dir(EMBEDDING_PROVIDER))
+    name = os.path.basename(default)
+    # CPersona fetches this same int8 graph into a folder it names for it.
+    folder = os.path.join(directory, "models", "bge-m3-int8" if name == "bge-m3" else name)
+    # Every model has this file, and a download fetches it after the graph.
+    if not os.path.exists(os.path.join(folder, "tokenizer.json")) and os.path.exists(
+        os.path.join(default, "tokenizer.json")
+    ):
+        folder = default
+    _MODEL_DIRS[EMBEDDING_PROVIDER] = folder
+    if not os.environ.get("ONNX_MODEL_DIR"):
+        ONNX_MODEL_DIR = folder
+
+
 def _select_ort_providers() -> list:
     """Select ONNX Runtime execution providers with cross-platform fallback.
 

@@ -13,6 +13,9 @@ CPersona's local service):
                    service while it stops.
 ``service.alive``  held by the service for as long as it runs.
 
+The search index and the model are there too unless a setting says where they are
+(``server.move_defaults_to``), whatever folder the service was started in.
+
 It serves the REST endpoints only, never MCP, on a port it binds itself on
 127.0.0.1 and ::1, and makes a token of its own at each start, written only in
 the record. Every request must carry that token, except the proof a client asks
@@ -270,6 +273,7 @@ async def serve() -> None:
         raise SystemExit(1)
     liveness = _Liveness(fd)
     server.MODEL_DOWNLOAD_ALLOWED = False
+    server.move_defaults_to(service_dir())
     try:
         try:
             await server.open_backends()
