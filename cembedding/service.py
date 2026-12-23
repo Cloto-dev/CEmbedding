@@ -2,9 +2,10 @@
 
 With ``EMBEDDING_TRANSPORT=resident`` this server runs as a local service: one
 process for the user, started by whichever client needs embeddings first and
-found by the others through files in ``~/.cembedding/``, a directory only this
-user can enter (the parts are in ``_vendored_mcp_common/``, shared with
-CPersona's local service):
+found by the others through files in ``~/.cembedding/``. The service creates that
+directory so that only this user can enter it, and leaves one that is already
+there as it is (the parts are in ``_vendored_mcp_common/``, shared with CPersona's
+local service):
 
 ``service.json``   the record: the port, the process id, the token, and the
                    versions a client checks before it uses the service
