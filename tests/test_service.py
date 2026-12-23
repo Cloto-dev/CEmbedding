@@ -719,6 +719,44 @@ def test_the_service_starts_in_a_folder_it_cannot_write_to(tmp_path):
         proc.communicate()
 
 
+@pytest.mark.parametrize("transport", ["resident", "stdio"])
+def test_a_process_whose_index_does_not_open_ends(transport, tmp_path):
+    # The index's connection has a thread, which kept the failed process running.
+    bad = tmp_path / "bad.db"
+    bad.write_bytes(b"not a database " * 100)
+    proc = _start(tmp_path, tmp_path, EMBEDDING_TRANSPORT=transport, EMBEDDING_INDEX_DB_PATH=str(bad))
+    try:
+        log = proc.communicate(timeout=20)[1].decode()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+    assert proc.returncode == 1 and "file is not a database" in log
+    if transport == "resident":
+        assert "ERROR: The CEmbedding service cannot start: file is not a database" in log
+
+
+def test_the_stdio_server_ends_with_its_client_when_the_rest_port_is_taken(tmp_path):
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        proc = _start(tmp_path, tmp_path, EMBEDDING_HTTP_PORT=str(taken.getsockname()[1]))
+        try:
+            client = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}
+            ask = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": client}
+            proc.stdin.write(json.dumps(ask).encode() + b"\n")
+            proc.stdin.flush()
+            # It serves its client without the endpoint ...
+            assert json.loads(proc.stdout.readline())["result"]["serverInfo"]["version"] == __version__
+            # ... and ends when the client closes stdin.
+            log = proc.communicate(timeout=20)[1].decode()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+    assert proc.returncode == 1 and "error while attempting to bind on address" in log
+
+
 # --- the order it stops in, and what does not apply -----------------------------
 
 

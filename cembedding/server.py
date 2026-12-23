@@ -2534,11 +2534,17 @@ async def _run_streamable_http() -> None:
 async def open_backends() -> None:
     """Load the provider and, when the index is enabled, open it."""
     global _provider, _vector_index
-    _provider = create_provider()
-    await _provider.initialize()
-    if EMBEDDING_INDEX_ENABLED:
-        _vector_index = VectorIndex(EMBEDDING_INDEX_DB_PATH)
-        await _vector_index.initialize()
+    try:
+        _provider = create_provider()
+        await _provider.initialize()
+        if EMBEDDING_INDEX_ENABLED:
+            _vector_index = VectorIndex(EMBEDDING_INDEX_DB_PATH)
+            await _vector_index.initialize()
+    except BaseException:
+        # An index that failed part way, on a file that is not a database for one,
+        # has its connection open, and the connection's thread keeps the process.
+        await close_backends()
+        raise
 
 
 async def close_backends() -> None:
@@ -2591,7 +2597,10 @@ async def main():
             await http_task
         except asyncio.CancelledError:
             pass
-        await close_backends()
+        finally:
+            # Also when the endpoint had failed, on a port already taken for one: an
+            # index left open keeps the process running after its client is gone.
+            await close_backends()
         logger.info("Embedding server shut down")
 
 
