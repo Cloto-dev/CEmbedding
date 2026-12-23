@@ -1998,16 +1998,33 @@ def create_provider() -> EmbeddingProvider:
 
 _provider: EmbeddingProvider | None = None
 
+#: The largest request body the REST endpoints read, here and in the local service.
+#: aiohttp's own limit of 1 MiB refuses batches the other limits allow: 100 texts of
+#: 16,000 Japanese characters are 4.6 MiB as UTF-8 and 9.2 MiB with every character
+#: escaped.
+MAX_BODY_BYTES = 16 * 1024 * 1024
+
+
+async def _json_body(request: web.Request):
+    """The request's JSON body, or the answer that refuses it."""
+    try:
+        return await request.json()
+    except web.HTTPRequestEntityTooLarge:
+        return web.json_response(
+            {"error": f"Request body exceeds limit (max {MAX_BODY_BYTES // (1024 * 1024)} MiB)"}, status=413
+        )
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+
 
 async def handle_embed(request: web.Request) -> web.Response:
     """POST /embed — Generate embeddings for input texts."""
     if _provider is None:
         return web.json_response({"error": "Provider not initialized"}, status=503)
 
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    body = await _json_body(request)
+    if isinstance(body, web.Response):
+        return body
 
     texts = body.get("texts")
     if not isinstance(texts, list) or not texts:
@@ -2052,10 +2069,9 @@ async def handle_count_tokens(request: web.Request) -> web.Response:
     if _provider is None:
         return web.json_response({"error": "Provider not initialized"}, status=503)
 
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    body = await _json_body(request)
+    if isinstance(body, web.Response):
+        return body
 
     texts = body.get("texts")
     if not isinstance(texts, list) or not texts or not all(isinstance(t, str) for t in texts):
@@ -2095,10 +2111,9 @@ async def handle_index(request: web.Request) -> web.Response:
     if _provider is None or _vector_index is None:
         return web.json_response({"error": "Not initialized"}, status=503)
 
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    body = await _json_body(request)
+    if isinstance(body, web.Response):
+        return body
 
     namespace = body.get("namespace", "default")
     items = body.get("items")
@@ -2124,10 +2139,9 @@ async def handle_search(request: web.Request) -> web.Response:
     if _provider is None or _vector_index is None:
         return web.json_response({"error": "Not initialized"}, status=503)
 
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    body = await _json_body(request)
+    if isinstance(body, web.Response):
+        return body
 
     namespace = body.get("namespace", "default")
     query = body.get("query")
@@ -2150,10 +2164,9 @@ async def handle_remove(request: web.Request) -> web.Response:
     if _vector_index is None:
         return web.json_response({"error": "Not initialized"}, status=503)
 
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    body = await _json_body(request)
+    if isinstance(body, web.Response):
+        return body
 
     namespace = body.get("namespace", "default")
     ids = body.get("ids")
@@ -2173,10 +2186,9 @@ async def handle_purge(request: web.Request) -> web.Response:
     if _vector_index is None:
         return web.json_response({"error": "Not initialized"}, status=503)
 
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    body = await _json_body(request)
+    if isinstance(body, web.Response):
+        return body
 
     namespace = body.get("namespace")
     if not isinstance(namespace, str) or not namespace.strip():
@@ -2206,7 +2218,7 @@ def add_rest_routes(app: web.Application) -> None:
 def build_http_app(auth_token: str | None) -> web.Application:
     """The REST application: every route behind the same bearer middleware."""
     middlewares = [aiohttp_bearer_middleware(auth_token)] if auth_token else []
-    app = web.Application(middlewares=middlewares)
+    app = web.Application(middlewares=middlewares, client_max_size=MAX_BODY_BYTES)
     add_rest_routes(app)
     return app
 

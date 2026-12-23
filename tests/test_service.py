@@ -883,6 +883,56 @@ async def test_the_service_refuses_a_question_that_is_not_a_proof(home, monkeypa
     await _stopped(task)
 
 
+# --- what both REST servers answer --------------------------------------------------
+
+
+def _rest_app(which):
+    """The application of the local service or of the endpoint beside stdio, wanting ``TOKEN``."""
+    if which == "service":
+        return service.build_app(TOKEN, PORT, service.State(), asyncio.Event())
+    return server.build_http_app(TOKEN)
+
+
+BOTH_SERVERS = pytest.mark.parametrize("which", ["service", "stdio"])
+
+
+@BOTH_SERVERS
+async def test_a_batch_the_other_limits_allow_is_read(which, home, monkeypatch):
+    monkeypatch.setattr(server, "_provider", home)
+    # 100 texts of 16,000 characters, each escaped: 9.2 MiB.
+    body = json.dumps({"texts": ["\u8a18" * 16_000] * 100})
+    assert len(body) > 9 * 1024 * 1024
+    async with TestClient(TestServer(_rest_app(which))) as client:
+        answer = await client.post("/embed", data=body, headers=_headers())
+        assert answer.status == 200, await answer.text()
+        assert len((await answer.json())["embeddings"]) == 100
+
+
+@BOTH_SERVERS
+async def test_a_body_over_the_limit_is_refused_by_its_size(which, home, monkeypatch):
+    monkeypatch.setattr(server, "_provider", home)
+    async with TestClient(TestServer(_rest_app(which))) as client:
+        answer = await client.post("/embed", data=b" " * (16 * 1024 * 1024 + 1), headers=_headers())
+        assert answer.status == 413
+        assert await answer.json() == {"error": "Request body exceeds limit (max 16 MiB)"}
+
+
+async def test_every_route_with_a_body_tells_one_too_large_from_one_that_is_not_json(home, monkeypatch):
+    monkeypatch.setattr(server, "_provider", home)
+    monkeypatch.setattr(server, "_vector_index", object())
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_ENABLED", True)
+    monkeypatch.setattr(server, "MAX_BODY_BYTES", 1024 * 1024)
+    async with TestClient(TestServer(server.build_http_app(None))) as client:
+        for path in ("/embed", "/count_tokens", "/index", "/search", "/remove", "/purge"):
+            answer = await client.post(path, data=b" " * (1024 * 1024 + 1))
+            assert (answer.status, await answer.json()) == (
+                413,
+                {"error": "Request body exceeds limit (max 1 MiB)"},
+            ), path
+            answer = await client.post(path, data=b"{")
+            assert (answer.status, await answer.json()) == (400, {"error": "Invalid JSON body"}), path
+
+
 # --- no download ------------------------------------------------------------------
 
 

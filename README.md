@@ -31,6 +31,9 @@ Request:  { "texts": ["string", ...] }                 # non-empty array, max 10
 Response: { "embeddings": [[float, ...], ...], "dimensions": <int> }
 ```
 
+The REST endpoints read a request body of up to 16 MiB: 100 texts of 16,000 characters
+fit, as UTF-8 in any language. A larger body is answered `413`.
+
 ### Where the vector stops seeing a text
 
 A model embeds only the first `window` tokens of a text; the rest is stored by the

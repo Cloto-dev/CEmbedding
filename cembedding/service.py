@@ -220,7 +220,7 @@ def build_app(token: str, port: int, state: State, stop: asyncio.Event) -> web.A
         stop.set()
         return answer
 
-    app = web.Application(middlewares=[door(token, port, state)])
+    app = web.Application(middlewares=[door(token, port, state)], client_max_size=server.MAX_BODY_BYTES)
     app.router.add_post(service_proof.PATH, prove)
     # Here only. The REST endpoint of the stdio transport (server.build_http_app)
     # may listen beyond loopback and need no token, so a request there must not
