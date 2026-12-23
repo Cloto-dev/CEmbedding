@@ -283,16 +283,17 @@ user's clients share: the first client that needs embeddings starts it, and the
 others find the same process instead of each loading a model of its own. It is
 meant to be started by a client, not by hand.
 
-Its files are in `~/.cembedding/`. The service creates that directory so that only
-you can enter it; one that is already there is used as it is, with the permissions
-it has (`chmod 700 ~/.cembedding` closes it to others).
+Its files are in `~/.cembedding/`. The files the service makes there are readable by
+you only. It creates the directory so that only you can enter it too, but one that is
+already there is used as it is: the model download below, run first, makes it with your
+usual permissions (`chmod 700 ~/.cembedding` closes it to others).
 
 | File | What it is |
 |------|------------|
 | `service.json` | The record: the port, the process id, the token, and the versions a client checks before it uses the service |
 | `service.lock` | Held while a client finds or starts the service, and while the service stops |
 | `service.alive` | Held by the service from its start until it has stopped serving and closed its index. A model run that takes longer than the 60 seconds a stop waits cannot be interrupted: the process then lives on without this lock until the run ends, and a new service can already be running beside it |
-| `embedding_index.db` | The search index, unless `EMBEDDING_INDEX_DB_PATH` names another file or `EMBEDDING_INDEX_ENABLED` is `false` |
+| `embedding_index.db` | The search index, unless `EMBEDDING_INDEX_DB_PATH` names another file or `EMBEDDING_INDEX_ENABLED` is `false`. It starts empty: an index another transport made, in `data/embedding_index.db` for one, is not picked up. Set `EMBEDDING_INDEX_DB_PATH` to that file's absolute path to go on using it |
 | `models/` | The model, unless `ONNX_MODEL_DIR` or `MLX_MODEL_DIR` names its directory |
 
 These places do not depend on the folder the service is started in, which is that of

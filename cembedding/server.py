@@ -1569,18 +1569,21 @@ class VectorIndex:
         total = base_rows + tail_rows
         if mapped is not None:
             logger.info(
-                "VectorIndex loaded: %d vectors across %d namespaces — sidecar mapped (%d base, %d tail, watermark %d)",
+                "VectorIndex loaded: %d vectors across %d namespaces in %s — "
+                "sidecar mapped (%d base, %d tail, watermark %d)",
                 total,
                 len(self._groups),
+                self._db_path,
                 base_rows,
                 tail_rows,
                 mapped.watermark,
             )
         else:
             logger.info(
-                "VectorIndex loaded: %d vectors across %d namespaces — from SQLite (%s)",
+                "VectorIndex loaded: %d vectors across %d namespaces in %s — from SQLite (%s)",
                 total,
                 len(self._groups),
+                self._db_path,
                 reason,
             )
 

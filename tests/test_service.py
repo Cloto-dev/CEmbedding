@@ -195,7 +195,9 @@ def home(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "ONNX_MODEL_DIR", server.ONNX_MODEL_DIR)
     monkeypatch.setattr(server, "_MODEL_DIRS", dict(server._MODEL_DIRS))
     monkeypatch.setattr(server, "_vector_index", None)
-    return provider
+    umask = os.umask(0o022)  # the usual one, which lets others read a new file
+    yield provider
+    os.umask(umask)
 
 
 async def _record(task, within=5.0):
@@ -595,6 +597,32 @@ async def test_the_index_does_not_depend_on_the_folder_the_service_is_started_in
         assert os.listdir(tmp_path / folder) == []
     assert found == [["x"], ["x"]]
     assert os.path.exists(os.path.join(service.service_dir(), "embedding_index.db"))
+
+
+@pytest.mark.skipif(not fileperms.mode_bits_are_enforced(), reason="mode bits are not the access control here")
+async def test_the_index_is_private_in_a_folder_others_can_enter(home, monkeypatch, caplog):
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_ENABLED", True)
+    monkeypatch.delenv("EMBEDDING_INDEX_DB_PATH", raising=False)
+    monkeypatch.setenv("EMBEDDING_SIDECAR_MIN_ROWS", "1")
+    caplog.set_level(logging.INFO)
+    # As the documented model download leaves it.
+    os.makedirs(os.path.join(service.service_dir(), "models"))
+    assert os.stat(service.service_dir()).st_mode & 0o777 == 0o755
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    await _asked(info, "/index", {"items": [{"id": "a", "text": "hello"}]})
+    path = os.path.join(service.service_dir(), "embedding_index.db")
+    # The log names the file, as it may not be the one a client expects.
+    assert f"VectorIndex loaded: 0 vectors across 0 namespaces in {path} " in caplog.text
+    names = {"embedding_index.db", "embedding_index.db-wal", "embedding_index.db-shm"}
+    assert names <= set(os.listdir(service.service_dir()))
+    service.IDLE_SECS = 0.05
+    for _ in range(2):  # as it runs, and once stopped, when the sidecar is written
+        for name in os.listdir(service.service_dir()):
+            if name != "models":
+                assert os.stat(os.path.join(service.service_dir(), name)).st_mode & 0o077 == 0, name
+        await _stopped(task)
+    assert os.path.exists(f"{path}.sidecar")
 
 
 async def test_an_index_path_the_user_set_is_used_as_it_is(home, monkeypatch, tmp_path):

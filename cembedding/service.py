@@ -16,7 +16,10 @@ local service):
                    and closed its index.
 
 The search index and the model are there too unless a setting says where they are
-(``server.move_defaults_to``), whatever folder the service was started in.
+(``server.move_defaults_to``), whatever folder the service was started in, except
+that a model found only in ``data/models`` of that folder is used from there. Every
+file the service makes, the index among them, is for this user only, also in a
+directory that others can enter.
 
 It serves the REST endpoints only, never MCP, on a port it binds itself on
 127.0.0.1 and ::1, and makes a token of its own at each start, written only in
@@ -288,6 +291,9 @@ async def serve() -> None:
     liveness = _Liveness(fd)
     server.MODEL_DOWNLOAD_ALLOWED = False
     server.move_defaults_to(service_dir())
+    # SQLite makes the index with the mode the umask leaves, and the directory may
+    # have been made by a model download, open to others.
+    os.umask(0o077)
     try:
         try:
             with _starting():
