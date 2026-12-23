@@ -933,6 +933,22 @@ async def test_every_route_with_a_body_tells_one_too_large_from_one_that_is_not_
             assert (answer.status, await answer.json()) == (400, {"error": "Invalid JSON body"}), path
 
 
+@BOTH_SERVERS
+@pytest.mark.parametrize("raw", [b"\xff", TOKEN.encode() + b"\xf6", "t\u00f6k".encode()])
+async def test_a_token_of_other_bytes_is_a_wrong_token(which, raw, home, monkeypatch, caplog):
+    monkeypatch.setattr(server, "_provider", home)
+    async with TestServer(_rest_app(which)) as running:
+        reader, writer = await asyncio.open_connection("127.0.0.1", running.port)
+        try:
+            writer.write(b"GET /capabilities HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n" % PORT)
+            writer.write(b"Authorization: Bearer " + raw + b"\r\n\r\n")
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+        finally:
+            writer.close()
+    assert head.startswith(b"HTTP/1.1 401 ")
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], caplog.text
+
+
 # --- no download ------------------------------------------------------------------
 
 
