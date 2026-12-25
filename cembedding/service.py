@@ -14,6 +14,9 @@ local service):
                    service while it stops.
 ``service.alive``  held by the service from its start until it has stopped serving
                    and closed its index.
+``service.hold``   there while the user keeps the service stopped. A client writes
+                   and removes it (CPersona's ``cpersona embedding hold`` and
+                   ``start``); its presence alone counts.
 
 The search index and the model are there too unless a setting says where they are
 (``server.move_defaults_to``), whatever folder the service was started in, except
@@ -33,6 +36,12 @@ page has no use for this service. ``EMBEDDING_HTTP_HOST``,
 It never downloads a model: one that is not on disk stops it from starting, as
 fetching a model is for the user to agree to, not something a started process
 does on its own.
+
+It does not serve while the user keeps it stopped: it looks for the hold once it has
+its liveness lock, before it reads the model, and exits. A client that knows the hold
+starts none then; this is for one that does not, and for a hold that is written while
+the service starts. Whoever writes it looks at the liveness lock afterwards, and asks a
+service that got past this point to stop.
 
 It stops once no request has used it for :data:`IDLE_SECS` while the machine
 was awake, on SIGTERM or SIGINT, or when a client asks it to (``POST
@@ -107,6 +116,10 @@ def start_lock_path() -> str:
 
 def alive_path() -> str:
     return os.path.join(service_dir(), "service.alive")
+
+
+def hold_path() -> str:
+    return os.path.join(service_dir(), "service.hold")
 
 
 class State:
@@ -289,6 +302,15 @@ async def serve() -> None:
         )
         raise SystemExit(1)
     liveness = _Liveness(fd)
+    if resident.is_held(hold_path()):
+        liveness.release()
+        # Read by the client that started this one, and shown to its user as the reason.
+        logger.error(
+            "The user stopped the CEmbedding service, and it stays stopped until they start it again "
+            "(`cpersona embedding start`, or remove %s); this one exits without serving",
+            hold_path(),
+        )
+        raise SystemExit(1)
     server.MODEL_DOWNLOAD_ALLOWED = False
     # SQLite makes the index with the mode the umask leaves, and the directory may
     # have been made by a model download, open to others.
