@@ -1051,6 +1051,53 @@ async def test_the_service_does_not_start_without_its_model(home, monkeypatch, c
     assert f"cannot start: {error}" in caplog.text
 
 
+@pytest.mark.parametrize("content", ["", "not json"])
+async def test_the_service_does_not_serve_while_the_user_keeps_it_stopped(home, monkeypatch, caplog, content):
+    # Written as the service takes its lock: a hold it looked for any earlier would be
+    # missed by the service, and the service by whoever writes the hold.
+    take = resident.hold_liveness
+
+    def held_meanwhile(path):
+        fd = take(path)
+        with open(service.hold_path(), "w") as fh:
+            fh.write(content)
+        return fd
+
+    async def read_the_model():
+        raise AssertionError("the model was read for a service that does not serve")
+
+    monkeypatch.setattr(resident, "hold_liveness", held_meanwhile)
+    monkeypatch.setattr(home, "initialize", read_the_model)
+    with pytest.raises(SystemExit) as stopped:
+        await service.serve()
+    assert stopped.value.code == 1 and "`cpersona embedding start`" in caplog.text
+    assert not os.path.exists(service.record_path())
+    fd = take(service.alive_path())
+    assert fd is not None, "the lock was kept, so the next start would find a service running"
+    os.close(fd)
+
+
+def test_a_started_process_ends_while_it_is_held_and_serves_afterwards(tmp_path):
+    files = tmp_path / ".cembedding"
+    files.mkdir(mode=0o700)
+    (files / "service.hold").touch()
+    settings = {"EMBEDDING_TRANSPORT": "resident", "EMBEDDING_INDEX_ENABLED": "false"}
+    proc = _start(tmp_path, tmp_path, **settings)
+    _, said = proc.communicate(timeout=30)
+    assert proc.returncode == 1 and b"stays stopped until they start it again" in said
+    assert not (files / "service.json").exists()
+    (files / "service.hold").unlink()
+    proc = _start(tmp_path, tmp_path, **settings)
+    try:
+        deadline = time.monotonic() + 30
+        while resident.load_record(str(files / "service.json")) is None:
+            assert proc.poll() is None and time.monotonic() < deadline, "the process did not record itself"
+            time.sleep(0.05)
+    finally:
+        proc.kill()
+        proc.communicate()
+
+
 ONNX_PROVIDERS = [
     ("OnnxMiniLMProvider", "download"),
     ("OnnxBgeM3Provider", "download_bge_m3"),

@@ -294,6 +294,7 @@ usual permissions (`chmod 700 ~/.cembedding` closes it to others).
 | `service.json` | The record: the port, the process id, the token, and the versions a client checks before it uses the service |
 | `service.lock` | Held while a client finds or starts the service, and while the service stops |
 | `service.alive` | Held by the service from its start until it has stopped serving and closed its index. A model run that takes longer than the 60 seconds a stop waits cannot be interrupted: the process then lives on without this lock until the run ends, and a new service can already be running beside it |
+| `service.hold` | There while you keep the service stopped, whatever is in it: a service that finds it as it starts exits without serving. CPersona's `cpersona embedding hold` writes it and stops the running service, and `cpersona embedding start` removes it and starts the service |
 | `embedding_index.db` | The search index, unless `EMBEDDING_INDEX_DB_PATH` names another file or `EMBEDDING_INDEX_ENABLED` is `false`. It starts empty: an index another transport made, in `data/embedding_index.db` for one, is not picked up. Set `EMBEDDING_INDEX_DB_PATH` to that file's absolute path to go on using it |
 | `models/` | The model, unless `ONNX_MODEL_DIR` or `MLX_MODEL_DIR` names its directory |
 
