@@ -85,7 +85,11 @@ def token_matches(presented: str, expected: str) -> bool:
     """Constant-time comparison. An empty presented token is always wrong."""
     if not presented or not expected:
         return False
-    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+    # aiohttp and os.environ hand over a byte that is not UTF-8 as a surrogate,
+    # which a plain encode raises on.
+    return hmac.compare_digest(
+        presented.encode("utf-8", "surrogateescape"), expected.encode("utf-8", "surrogateescape")
+    )
 
 
 def check_startup(surface: str, host: str, token: str, *, require: bool | None = None) -> None:

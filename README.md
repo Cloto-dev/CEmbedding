@@ -31,6 +31,10 @@ Request:  { "texts": ["string", ...] }                 # non-empty array, max 10
 Response: { "embeddings": [[float, ...], ...], "dimensions": <int> }
 ```
 
+One request may carry up to 100 texts and 1,600,000 characters in all (100 texts of 16,000
+characters), in a body of up to 16 MiB. More characters or a larger body are answered `413`.
+Reading that much text can take several hundred MiB of memory for each request in progress.
+
 ### Where the vector stops seeing a text
 
 A model embeds only the first `window` tokens of a text; the rest is stored by the
@@ -69,11 +73,17 @@ Response: { "identity":    { "provider": ..., "model": ..., "dimensions": <int>,
             "fingerprint": "1:<hex>" | null }
 ```
 
-- `fingerprint` is the one value to store beside a vector. Two vectors may be compared
-  when their fingerprints are equal.
-- It covers everything that moves the numbers: the graph and tokenizer contents, the
+- `fingerprint` is the one value to store beside a vector. Equal fingerprints mean the
+  same model files, read the same way: it covers the graph and tokenizer contents, the
   width, the truncation window, the pooling, and the provider. Two precisions of one
   model fingerprint differently; a configured model name cannot tell them apart.
+- Equal fingerprints do not promise identical vectors, because the fingerprint does not
+  name what ran the graph: the ONNX Runtime version, the execution provider and the graph
+  optimization level. It matters most for a graph that quantizes at run time, such as the
+  int8 bge-m3 graph, whose vectors change a little between ONNX Runtime releases: for 8
+  texts on Apple Silicon, the cosine between a text's vectors from 1.23.2 and from 1.32.0
+  was 0.99 on average and 0.98 at the lowest. The fp32 MiniLM graph gave 1.00 between the
+  same two. Keep the installed `onnxruntime` at one version where that difference matters.
 - `incomplete` names the components this deployment could not establish, and `fingerprint`
   is then `null` — never a shorter fingerprint over the part it knew. A remote API
   (`api_openai`) and the MLX provider report at least their digests as missing, because
@@ -87,7 +97,9 @@ Point any client (e.g. CPersona's `CPERSONA_EMBEDDING_URL` / generic `EMBEDDING_
 
 ## Quick Start (on-device ONNX)
 
-**Prerequisites:** Python 3.10+
+**Prerequisites:** Python 3.10 or later. CI runs 3.10 and 3.12; 3.13 and 3.14 work as
+well. On an Intel Mac, on-device ONNX needs Python 3.13 or older (with uv, add
+`--python 3.13` to the `uvx` commands below): ONNX Runtime has no Intel Mac build for 3.14.
 
 ```bash
 # Download a model into ./data/models (bge-m3: MIT-licensed, multilingual)
@@ -165,7 +177,7 @@ Set `EMBEDDING_PROVIDER`:
 | `onnx_bge_m3` | bge-m3, int8 ONNX ([Xenova/bge-m3](https://huggingface.co/Xenova/bge-m3), ~550 MB, 1024d) | Local CPU, multilingual, MIT. Recommended |
 | `onnx_jina_v5_nano` | jina-embeddings-v5-text-nano-retrieval (~212M params in the fp32 ONNX graph, 768d) | Local CPU. Licensed [CC BY-NC 4.0](https://huggingface.co/jinaai/jina-embeddings-v5-text-nano-retrieval): non-commercial use only |
 | `onnx_miniml` | all-MiniLM-L6-v2 (22M, 384d) | Local CPU, smallest, English only, Apache 2.0 |
-| `mlx_bge_m3` | bge-m3 (MLX) | Apple Silicon only — `pip install ".[mlx]"` |
+| `mlx_bge_m3` | bge-m3 (MLX) | Apple Silicon only — `pip install "cembedding[mlx]"` |
 | `auto_bge_m3` | bge-m3 | Auto-selects MLX on Apple Silicon, ONNX elsewhere. MLX runs fp16, so its vectors differ from `onnx_bge_m3`'s: keep one store on one of the two |
 | `api_openai` | provider's model | OpenAI-compatible API; needs `EMBEDDING_API_KEY` (+ optional `EMBEDDING_API_URL`, `EMBEDDING_MODEL`) |
 
@@ -193,23 +205,26 @@ Vectors already indexed with one precision stay usable with another (the mixed-p
 |---------|---------|-------------|
 | `EMBEDDING_PROVIDER` | `api_openai` | Provider (see table above) |
 | `EMBEDDING_TRANSPORT` | `stdio` | `stdio`: MCP over stdio, with the REST endpoints on `EMBEDDING_HTTP_PORT` beside it. `streamable-http`: MCP over Streamable HTTP on `EMBEDDING_MCP_HTTP_PORT`, without the REST endpoints. `resident`: a local service the user's clients share, REST only (see [Run it as a local service](#run-it-as-a-local-service)) |
+| `EMBEDDING_MCP_HTTP_PORT` | `8403` | Port of the `streamable-http` transport |
+| `EMBEDDING_MCP_HTTP_HOST` | `0.0.0.0` | Address the `streamable-http` transport binds to: every interface unless you change it, so set a token (see [Authentication](#authentication-v062)) |
 | `EMBEDDING_HTTP_PORT` | `8401` | HTTP port for `/embed` |
 | `EMBEDDING_HTTP_HOST` | `127.0.0.1` | Address `/embed` binds to. Loopback is right for a single host; a container has to bind an address its peers can reach (see [Run it in a container](#run-it-in-a-container)). Moving it decides nothing about who may call — a token does |
 | `EMBEDDING_INDEX_ENABLED` | `true` | Enable the persistent vector index endpoints (`/index`, `/search`, `/remove`, `/purge`) |
-| `EMBEDDING_INDEX_DB_PATH` | `data/embedding_index.db` | SQLite file backing the vector index |
+| `EMBEDDING_INDEX_DB_PATH` | `data/embedding_index.db` | SQLite file backing the vector index. The default is under the current directory; the local service's is `~/.cembedding/embedding_index.db` |
 | `EMBEDDING_SEARCH_BACKEND` | `numpy` | `/search` matmul backend. `numpy` (Accelerate BLAS) or `mlx` (Apple-GPU resident matrix; falls back to numpy when mlx is absent) |
 | `EMBEDDING_SIDECAR` | `auto` | Startup source for the resident vectors: `auto` uses the sidecar file (see below), `off` always reads them from SQLite |
 | `EMBEDDING_SIDECAR_PATH` | `<index db>.sidecar` | Where the sidecar file lives |
 | `EMBEDDING_SIDECAR_MIN_ROWS` | `10000` | Smallest corpus that gets a sidecar; below it the in-memory index is cheap enough that a file adds nothing |
 | `EMBEDDING_SIDECAR_MAX_TAIL` | `0.25` | Rebuild when the rows written since the last build exceed this fraction of the rows in the file |
-| `ONNX_MODEL_DIR` | (auto) | Override the model directory for ONNX providers |
+| `ONNX_MODEL_DIR` | (auto) | Override the model directory for ONNX providers. The default is under `data/models` in the current directory; the local service's is under `~/.cembedding/models` |
+| `MLX_MODEL_DIR` | — | Directory holding the MLX model, for `mlx_bge_m3` and for `auto_bge_m3` on Apple Silicon. Unset, the model is fetched from Hugging Face on first use, except by the local service |
 | `ONNX_EP_PREFERENCE` | (auto) | ONNX execution providers, comma-separated. Empty = auto (DirectML on Windows, CUDA or ROCm when that onnxruntime build is installed, else CPU; CPU always ensured). CoreML is never picked automatically, because on models without fixed input shapes it can hang mid-run and stall every queued request; set `CoreMLExecutionProvider` to use it on macOS |
 | `ONNX_MAX_SEQ_LEN` | `2048` | Max tokenization length (1–8192; MiniLM clamped to 512 internally) |
 | `EMBEDDING_MODEL_VARIANT` | `fp32` | Precision of jina-v5-nano to load: `fp32` / `fp16` / `int8` (downloaded on first use). See [Model precision](#model-precision) before changing it |
 | `ONNX_INTRA_OP_THREADS` | `0` | ONNX Runtime intra-op threads. `0` = runtime default (physical cores). Set it when the process runs under a CPU quota the runtime cannot see (container limit, shared host) |
 | `ONNX_GRAPH_OPT_LEVEL` | `all` | ONNX Runtime graph optimization: `disable` / `basic` / `extended` / `all`. Lower it only to compare against an un-fused graph |
 | `ONNX_ALLOW_SPINNING` | `0` | Whether ONNX Runtime's worker threads keep spinning on the CPU after a run, waiting for the next one. `1` restores the runtime's default. Off, the cores are free as soon as a request is answered: on a 4-core Intel host the spinning held 3 cores for about 1.4 s after each query, and a recall that embedded its query and then searched took a median of 1.58 s against 1.94 s with it. Embed calls were not slower without it (79-81 ms back to back through the server, in either setting) |
-| `EMBEDDING_MAX_BATCH` | `64` | Most texts one model run may carry when concurrent requests are merged into it. Local providers run one pass at a time, so requests that arrive while a pass is in flight share the next one instead of each paying for a pass (nothing waits for a batch to fill, and one request is never split). Results are bit-identical on the CPU provider; on accelerator providers the low bits (about 1e-6) can depend on the batch a text ran in, as they already did for multi-text requests. A graph that quantizes activations at run time (the int8 bge-m3 graph) computes one scale over the whole batch, so the server runs it one text at a time: each text gets the vector it gets alone, and on the CPU provider that is bit-identical whether or not its request was merged or sent beside other texts. Measured on the CPU provider, one text at a time took within 7% of a batch of 64 short texts and less than half the time of a batch of 16 long ones, since no text is padded to the longest. `0` disables merging |
+| `EMBEDDING_MAX_BATCH` | `64` | Most texts one model run may carry when concurrent requests are merged into it. Local providers run one pass at a time, so requests that arrive while a pass is in flight share the next one instead of each paying for a pass (nothing waits for a batch to fill, and one request is never split). The low bits of a vector (about 1e-7 on the CPU provider, 1e-6 on accelerator providers) can depend on the batch the text ran in, as they already did for multi-text requests. A graph that quantizes activations at run time (the int8 bge-m3 graph) computes one scale over the whole batch, so the server runs it one text at a time: each text gets the vector it gets alone, whether or not its request was merged or sent beside other texts. Measured on the CPU provider, one text at a time took within 7% of a batch of 64 short texts and less than half the time of a batch of 16 long ones, since no text is padded to the longest. `0` disables merging, for a client that needs the same request to give the same bits |
 | `EMBEDDING_API_KEY` | — | Required for `api_openai` |
 | `EMBEDDING_API_URL` | `https://api.openai.com/v1/embeddings` | API endpoint for `api_openai` |
 | `CEMBEDDING_AUTH_TOKEN` | — | Inbound bearer token. Unset = no authentication (see below) |
@@ -269,13 +284,23 @@ user's clients share: the first client that needs embeddings starts it, and the
 others find the same process instead of each loading a model of its own. It is
 meant to be started by a client, not by hand.
 
-It keeps three files in `~/.cembedding/`, a directory only you can enter:
+Its files are in `~/.cembedding/`. The files the service makes there are readable by
+you only. It creates the directory so that only you can enter it too, but one that is
+already there is used as it is: the model download below, run first, makes it with your
+usual permissions (`chmod 700 ~/.cembedding` closes it to others).
 
 | File | What it is |
 |------|------------|
 | `service.json` | The record: the port, the process id, the token, and the versions a client checks before it uses the service |
 | `service.lock` | Held while a client finds or starts the service, and while the service stops |
-| `service.alive` | Held by the service for as long as it runs |
+| `service.alive` | Held by the service from its start until it has stopped serving and closed its index. A model run that takes longer than the 60 seconds a stop waits cannot be interrupted: the process then lives on without this lock until the run ends, and a new service can already be running beside it |
+| `embedding_index.db` | The search index, unless `EMBEDDING_INDEX_DB_PATH` names another file or `EMBEDDING_INDEX_ENABLED` is `false`. It starts empty: an index another transport made, in `data/embedding_index.db` for one, is not picked up. Set `EMBEDDING_INDEX_DB_PATH` to that file's absolute path to go on using it |
+| `models/` | The model, unless `ONNX_MODEL_DIR` or `MLX_MODEL_DIR` names its directory |
+
+These places do not depend on the folder the service is started in, which is that of
+whichever client came first, with one exception: a model that is only in `data/models` of
+that folder is used from there, and a service started in another folder does not find it.
+A relative path in a setting depends on the start folder too, so give absolute ones.
 
 It serves the REST endpoints only, not MCP. It binds a port of its own choosing
 on `127.0.0.1`, and on `::1` where the machine has it, makes a new token at every
@@ -287,8 +312,22 @@ with an `Origin` header), is refused. `EMBEDDING_HTTP_HOST`,
 `EMBEDDING_HTTP_PORT` and `CEMBEDDING_AUTH_TOKEN` do not apply.
 
 It never downloads a model: if the provider's model is not on disk, it logs
-why and exits without serving. Download the model first
-(`python -m cembedding.download_model`).
+why and exits without serving. Fetch the model of your `EMBEDDING_PROVIDER` first,
+for bge-m3 with
+
+```bash
+ONNX_MODEL_DIR=~/.cembedding/models/bge-m3-int8 \
+    python -m cembedding.download_model --model bge-m3
+```
+
+| Provider | Directory under `~/.cembedding/models/` | How to fetch the model |
+|----------|------|------|
+| `onnx_bge_m3`, and `auto_bge_m3` where it runs ONNX | `bge-m3-int8`, the one CPersona's `cpersona embedding install` fills too | `--model bge-m3` |
+| `onnx_miniml` | `all-MiniLM-L6-v2` | `--model miniml` |
+| `onnx_jina_v5_nano` | `jina-embeddings-v5-text-nano` | `--model jina-v5-nano`, with `--variant` when you set `EMBEDDING_MODEL_VARIANT`. Non-commercial use only |
+| `mlx_bge_m3`, and `auto_bge_m3` where it runs MLX | any: set `MLX_MODEL_DIR` to it | `hf download mlx-community/bge-m3-mlx-fp16 --local-dir <directory>`; `cembedding.download_model` does not fetch this one |
+
+`api_openai` needs no model.
 
 It stops once no request has used it for 30 minutes (time the machine spends
 asleep does not count), on `SIGTERM` or `SIGINT`, or when a client asks it to
@@ -299,16 +338,37 @@ The service answers it `{"stopping": true}` before it begins to stop, so a clien
 service the same way on every system, including Windows, where the service has
 no signal handlers. As it stops, it answers new requests `503`, lets the
 requests in progress finish, their answers written, for up to 60 seconds, then
-closes its listeners, removes its record and lets go of `service.alive`. Only
-the local service has this route: the REST endpoint of the `stdio` transport,
-which may listen beyond loopback without a token, does not. A second process
-started while one runs exits without serving. An answer still being written
-counts as use, but a client that has not read its answer within 30 minutes has
-its connection closed, so that it cannot keep the service running.
+closes its listeners, removes its record, closes its index and lets go of
+`service.alive`. Only the local service has this route: the REST endpoint of the
+`stdio` transport, which may listen beyond loopback without a token, does not. A
+second process started while one runs exits without serving. An answer still being
+written counts as use, but a client that has not read its answer within 30 minutes
+has its connection closed, so that it cannot keep the service running.
+
+The service holds `service.lock` while it stops. A client must not hold that lock
+while it waits for the stop: the service would then stop only after waiting 120
+seconds for the lock.
 
 ## Use with CPersona
 
-Run this server, then tell CPersona to use it:
+A CPersona release that has the `cpersona embedding` command runs this server by
+itself. It needs two things:
+
+- the `cembedding` package with its `onnx` extra, installed in the environment CPersona
+  runs in: `uvx --with "cembedding[onnx]" cpersona`, or `pip install "cembedding[onnx]"`
+  beside a `pip install cpersona`;
+- your agreement to the model: `cpersona embedding install` says what it fetches
+  (bge-m3, about 0.6 GB), asks, and fetches it.
+
+CPersona then finds [the local service](#run-it-as-a-local-service), or starts it, when it
+needs a vector. There is nothing to run and nothing to set. Setting
+`CPERSONA_EMBEDDING_MODE` or `CPERSONA_EMBEDDING_URL` by hand switches this off, and so does
+`CPERSONA_VECTOR_SEARCH_MODE=remote`. CPersona's
+[embedding server page](https://github.com/Cloto-dev/CPersona/blob/master/docs/embedding-server.md)
+has the details.
+
+With an earlier CPersona, another model, or a server you run yourself, run this server and
+tell CPersona to use it:
 
 ```bash
 # CPersona MCP config env

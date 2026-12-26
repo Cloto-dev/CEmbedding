@@ -12,8 +12,13 @@ the release workflow additionally refuses to publish artifacts whose filenames d
 not carry the tag version. This file guards the shape those two rely on.
 """
 
+import json
 import re
 from pathlib import Path
+
+import pytest
+
+from cembedding import __version__, server
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -50,3 +55,27 @@ def test_the_publish_gate_reads_the_declared_version() -> None:
     assert not re.search(r"grep[^\n]*\^version = [^\n]*pyproject\.toml", workflow), (
         "the gate reads pyproject for a version that is no longer written there"
     )
+
+
+def _connector() -> dict:
+    return json.loads((REPO_ROOT / "cloto-connector.json").read_text(encoding="utf-8"))
+
+
+def test_the_connector_file_names_this_version() -> None:
+    """The one other place the version is written, which a release changes by hand."""
+    assert _connector()["version"] == __version__
+
+
+def test_the_connector_file_offers_the_providers_and_transports_a_host_can_choose(monkeypatch) -> None:
+    settings = {setting["name"]: setting for setting in _connector()["optional_env_vars"]}
+
+    monkeypatch.setattr(server, "EMBEDDING_PROVIDER", "no-such-provider")
+    with pytest.raises(ValueError) as refused:
+        server.create_provider()
+    providers = str(refused.value).partition("Supported: ")[2].split(", ")
+    assert len(providers) == 6
+    described = settings["EMBEDDING_PROVIDER"]["description"]
+    assert sorted(re.findall(r"\w+_\w+", described)) == sorted(providers)
+
+    transport = settings["EMBEDDING_TRANSPORT"]
+    assert transport["default"] == "stdio" and "streamable-http" in transport["description"]

@@ -40,7 +40,12 @@
     {
       "name": "EMBEDDING_PROVIDER",
       "default": "api_openai",
-      "description": "Embedding provider: api_openai | onnx_miniml | onnx_jina_v5_nano | onnx_bge_m3 | mlx_bge_m3."
+      "description": "Embedding provider: api_openai | onnx_miniml | onnx_jina_v5_nano | onnx_bge_m3 | mlx_bge_m3 | auto_bge_m3."
+    },
+    {
+      "name": "EMBEDDING_TRANSPORT",
+      "default": "stdio",
+      "description": "stdio (MCP over stdio, with the REST endpoints on EMBEDDING_HTTP_PORT) or streamable-http (MCP over Streamable HTTP on EMBEDDING_MCP_HTTP_PORT, 8403 when unset, without the REST endpoints)."
     },
     {
       "name": "EMBEDDING_HTTP_PORT",

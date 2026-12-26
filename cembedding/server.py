@@ -26,7 +26,7 @@ import numpy as np
 from aiohttp import web
 from mcp.server.stdio import stdio_server
 
-from cembedding import sidecar
+from cembedding import __version__, sidecar
 from cembedding._vendored_mcp_common.mcp_utils import ToolRegistry
 from cembedding.auth import (
     BearerTokenMiddleware,
@@ -161,10 +161,11 @@ _default_model_dir = _MODEL_DIRS.get(EMBEDDING_PROVIDER, "data/models/all-MiniLM
 MODEL_DOWNLOAD_ALLOWED = True
 
 
-def _no_download(what: str, path: str, command: str) -> FileNotFoundError:
-    """The error a provider raises for a missing model it may not fetch."""
+def _no_download(what: str, model_dir: str, arguments: str) -> FileNotFoundError:
+    """The error an ONNX provider raises for a missing model it may not fetch."""
     return FileNotFoundError(
-        f"{what} not found at {path}, and the local service does not download models. Download with: {command}"
+        f"{what} not found at {os.path.abspath(model_dir)}, and the local service does not download models. "
+        f"With ONNX_MODEL_DIR set to that folder, run: python -m cembedding.download_model {arguments}"
     )
 
 
@@ -174,6 +175,35 @@ if not ONNX_MODEL_DIR:
         ONNX_MODEL_DIR = os.path.join(_project_dir, _default_model_dir)
     else:
         ONNX_MODEL_DIR = _default_model_dir
+
+
+def move_defaults_to(directory: str) -> None:
+    """Move the defaults that are relative to the working directory into ``directory``.
+
+    For the local service (cembedding/service.py), whose working directory is that
+    of whichever client started it: the next client to start it would find another
+    index, or no model. A path the user set is used as it is. A model that is only
+    where the default pointed, as after a download into ``data/models`` of the
+    working directory, is still used from there.
+    """
+    global EMBEDDING_INDEX_DB_PATH, ONNX_MODEL_DIR
+    if not os.environ.get("EMBEDDING_INDEX_DB_PATH"):
+        EMBEDDING_INDEX_DB_PATH = os.path.join(directory, "embedding_index.db")
+    if EMBEDDING_PROVIDER not in _MODEL_DIRS:
+        return
+    default = _resolve_model_dir(EMBEDDING_PROVIDER)
+    name = os.path.basename(default)
+    # CPersona fetches this same int8 graph into a folder it names for it.
+    folder = os.path.join(directory, "models", "bge-m3-int8" if name == "bge-m3" else name)
+    # Every model has this file, and a download fetches it after the graph.
+    if not os.path.exists(os.path.join(folder, "tokenizer.json")) and os.path.exists(
+        os.path.join(default, "tokenizer.json")
+    ):
+        # Only now: a working directory that has been deleted has no absolute path.
+        folder = os.path.abspath(default)
+    _MODEL_DIRS[EMBEDDING_PROVIDER] = folder
+    if not os.environ.get("ONNX_MODEL_DIR"):
+        ONNX_MODEL_DIR = folder
 
 
 def _select_ort_providers() -> list:
@@ -707,10 +737,7 @@ class OnnxMiniLMProvider(EmbeddingProvider):
             import onnxruntime  # noqa: F401  # availability check; the session is built by _create_ort_session
             from tokenizers import Tokenizer
         except ImportError:
-            raise ImportError(
-                "onnx_miniml provider requires: uv pip install onnxruntime tokenizers\n"
-                "Or: uv pip install cloto-mcp-embedding[onnx]"
-            )
+            raise ImportError('onnx_miniml provider requires: uv pip install "cembedding[onnx]"')
 
         model_path = os.path.join(self._model_dir, "model.onnx")
         tokenizer_path = os.path.join(self._model_dir, "tokenizer.json")
@@ -718,7 +745,7 @@ class OnnxMiniLMProvider(EmbeddingProvider):
         # Auto-download model if missing
         if not os.path.exists(model_path) or not os.path.exists(tokenizer_path):
             if not MODEL_DOWNLOAD_ALLOWED:
-                raise _no_download("ONNX model", self._model_dir, "python -m cembedding.download_model")
+                raise _no_download("MiniLM ONNX model", self._model_dir, "--model miniml")
             logger.info("ONNX model not found, downloading automatically...")
             try:
                 from cembedding.download_model import download
@@ -727,7 +754,8 @@ class OnnxMiniLMProvider(EmbeddingProvider):
                     raise FileNotFoundError(f"Failed to download ONNX model to {self._model_dir}")
             except ImportError:
                 raise FileNotFoundError(
-                    f"ONNX model not found at {model_path}. Download with: python -m cembedding.download_model"
+                    f"ONNX model not found at {os.path.abspath(model_path)}. "
+                    f"Download with: python -m cembedding.download_model --model miniml"
                 )
 
         providers = _select_ort_providers()
@@ -916,11 +944,15 @@ class MlxBgeM3Provider(EmbeddingProvider):
     async def initialize(self) -> None:
         if not MODEL_DOWNLOAD_ALLOWED and not os.path.isdir(self._model_path):
             # A repository name, which the loader would fetch from the Hub.
-            raise _no_download("MLX model", self._model_path, "set MLX_MODEL_DIR to a downloaded model directory")
+            raise FileNotFoundError(
+                f"{self._model_path} is not a folder on this computer, and the local service does not download "
+                f"models. cembedding.download_model does not fetch the MLX model: get it with `hf download "
+                f"{MLX_BGE_M3_REPO} --local-dir <folder>` and set MLX_MODEL_DIR to that folder"
+            )
         try:
             from mlx_embeddings.utils import load as mlx_load
         except ImportError:
-            raise ImportError("mlx_bge_m3 requires: uv pip install mlx-embeddings")
+            raise ImportError('mlx_bge_m3 provider requires: uv pip install "cembedding[mlx]"')
 
         self._model, self._tokenizer = await asyncio.get_event_loop().run_in_executor(None, mlx_load, self._model_path)
         logger.info("MLX BGE-M3 provider initialized (path=%s)", self._model_path)
@@ -997,7 +1029,7 @@ class OnnxBgeM3Provider(EmbeddingProvider):
             import onnxruntime  # noqa: F401
             from tokenizers import Tokenizer
         except ImportError:
-            raise ImportError("onnx_bge_m3 provider requires: uv pip install onnxruntime tokenizers")
+            raise ImportError('onnx_bge_m3 provider requires: uv pip install "cembedding[onnx]"')
 
         model_dir_abs = os.path.abspath(self._model_dir)
         model_path = os.path.join(model_dir_abs, "model.onnx")
@@ -1005,9 +1037,7 @@ class OnnxBgeM3Provider(EmbeddingProvider):
 
         if not os.path.exists(model_path) or not os.path.exists(tokenizer_path):
             if not MODEL_DOWNLOAD_ALLOWED:
-                raise _no_download(
-                    "BGE-M3 ONNX model", model_dir_abs, "python -m cembedding.download_model --model bge-m3"
-                )
+                raise _no_download("BGE-M3 ONNX model", self._model_dir, "--model bge-m3")
             logger.info("BGE-M3 ONNX model not found, downloading...")
             try:
                 from cembedding.download_model import download_bge_m3
@@ -1107,10 +1137,7 @@ class OnnxJinaV5NanoProvider(EmbeddingProvider):
             import onnxruntime  # noqa: F401  # availability check — session is created in _create_session_with_fallback
             from tokenizers import Tokenizer
         except ImportError:
-            raise ImportError(
-                "onnx_jina_v5_nano provider requires: uv pip install onnxruntime tokenizers\n"
-                "Or: uv pip install cloto-mcp-embedding[onnx]"
-            )
+            raise ImportError('onnx_jina_v5_nano provider requires: uv pip install "cembedding[onnx]"')
 
         from cembedding.download_model import JINA_VARIANT_STEMS
 
@@ -1123,7 +1150,7 @@ class OnnxJinaV5NanoProvider(EmbeddingProvider):
                 raise _no_download(
                     f"Jina-v5-nano ONNX model ({EMBEDDING_MODEL_VARIANT})",
                     self._model_dir,
-                    f"python -m cembedding.download_model --model jina-v5-nano --variant {EMBEDDING_MODEL_VARIANT}",
+                    f"--model jina-v5-nano --variant {EMBEDDING_MODEL_VARIANT}",
                 )
             logger.info("Jina-v5-nano ONNX model (%s) not found, downloading...", EMBEDDING_MODEL_VARIANT)
             try:
@@ -1133,7 +1160,7 @@ class OnnxJinaV5NanoProvider(EmbeddingProvider):
                     raise FileNotFoundError(f"Failed to download model to {self._model_dir}")
             except ImportError:
                 raise FileNotFoundError(
-                    f"ONNX model not found at {model_path}. Download with: "
+                    f"ONNX model not found at {os.path.abspath(model_path)}. Download with: "
                     f"python -m cembedding.download_model --model jina-v5-nano --variant {EMBEDDING_MODEL_VARIANT}"
                 )
 
@@ -1543,18 +1570,21 @@ class VectorIndex:
         total = base_rows + tail_rows
         if mapped is not None:
             logger.info(
-                "VectorIndex loaded: %d vectors across %d namespaces — sidecar mapped (%d base, %d tail, watermark %d)",
+                "VectorIndex loaded: %d vectors across %d namespaces in %s — "
+                "sidecar mapped (%d base, %d tail, watermark %d)",
                 total,
                 len(self._groups),
+                self._db_path,
                 base_rows,
                 tail_rows,
                 mapped.watermark,
             )
         else:
             logger.info(
-                "VectorIndex loaded: %d vectors across %d namespaces — from SQLite (%s)",
+                "VectorIndex loaded: %d vectors across %d namespaces in %s — from SQLite (%s)",
                 total,
                 len(self._groups),
+                self._db_path,
                 reason,
             )
 
@@ -1972,16 +2002,51 @@ def create_provider() -> EmbeddingProvider:
 
 _provider: EmbeddingProvider | None = None
 
+#: The largest request body the REST endpoints read, here and in the local service.
+#: aiohttp's own limit of 1 MiB refuses batches the other limits allow: 100 texts of
+#: 16,000 Japanese characters are 4.6 MiB as UTF-8 and 9.2 MiB with every character
+#: escaped.
+MAX_BODY_BYTES = 16 * 1024 * 1024
+
+#: The most text one request may carry: 100 texts of 16,000 characters. The body
+#: limit does not bound the work, as those are 1.5 MiB in English and 9.2 MiB as
+#: escaped Japanese, and a tokenizer keeps some 200 times the size of an English
+#: text while it reads it: 15 MiB of English took 3 GB more.
+MAX_TEXTS = 100
+MAX_TEXT_CHARS = MAX_TEXTS * 16_000
+
+
+async def _json_body(request: web.Request):
+    """The request's JSON body, or the answer that refuses it."""
+    try:
+        return await request.json()
+    except web.HTTPRequestEntityTooLarge:
+        return web.json_response(
+            {"error": f"Request body exceeds limit (max {MAX_BODY_BYTES // (1024 * 1024)} MiB)"}, status=413
+        )
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+
+def _too_much(texts: list) -> web.Response | None:
+    """The answer that refuses more text than one request may carry, or None."""
+    if len(texts) > MAX_TEXTS:
+        return web.json_response({"error": f"Batch size exceeds limit (max {MAX_TEXTS})"}, status=400)
+    if sum(len(t) for t in texts if isinstance(t, str)) > MAX_TEXT_CHARS:
+        return web.json_response(
+            {"error": f"Text exceeds limit (max {MAX_TEXT_CHARS} characters in one request)"}, status=413
+        )
+    return None
+
 
 async def handle_embed(request: web.Request) -> web.Response:
     """POST /embed — Generate embeddings for input texts."""
     if _provider is None:
         return web.json_response({"error": "Provider not initialized"}, status=503)
 
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    body = await _json_body(request)
+    if isinstance(body, web.Response):
+        return body
 
     texts = body.get("texts")
     if not isinstance(texts, list) or not texts:
@@ -1990,9 +2055,9 @@ async def handle_embed(request: web.Request) -> web.Response:
             status=400,
         )
 
-    # Limit batch size to prevent OOM
-    if len(texts) > 100:
-        return web.json_response({"error": "Batch size exceeds limit (max 100)"}, status=400)
+    refused = _too_much(texts)
+    if refused is not None:
+        return refused
 
     token_info = body.get("token_info", False)
     if not isinstance(token_info, bool):
@@ -2026,10 +2091,9 @@ async def handle_count_tokens(request: web.Request) -> web.Response:
     if _provider is None:
         return web.json_response({"error": "Provider not initialized"}, status=503)
 
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    body = await _json_body(request)
+    if isinstance(body, web.Response):
+        return body
 
     texts = body.get("texts")
     if not isinstance(texts, list) or not texts or not all(isinstance(t, str) for t in texts):
@@ -2037,8 +2101,9 @@ async def handle_count_tokens(request: web.Request) -> web.Response:
             {"error": "'texts' must be a non-empty array of strings"},
             status=400,
         )
-    if len(texts) > 100:
-        return web.json_response({"error": "Batch size exceeds limit (max 100)"}, status=400)
+    refused = _too_much(texts)
+    if refused is not None:
+        return refused
 
     try:
         return web.json_response({"token_info": await _count_tokens(texts)})
@@ -2069,17 +2134,17 @@ async def handle_index(request: web.Request) -> web.Response:
     if _provider is None or _vector_index is None:
         return web.json_response({"error": "Not initialized"}, status=503)
 
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    body = await _json_body(request)
+    if isinstance(body, web.Response):
+        return body
 
     namespace = body.get("namespace", "default")
     items = body.get("items")
     if not isinstance(items, list) or not items:
         return web.json_response({"error": "'items' must be a non-empty array"}, status=400)
-    if len(items) > 100:
-        return web.json_response({"error": "Batch size exceeds limit (max 100)"}, status=400)
+    refused = _too_much([item.get("text") if isinstance(item, dict) else None for item in items])
+    if refused is not None:
+        return refused
 
     for item in items:
         if not isinstance(item, dict) or "id" not in item or "text" not in item:
@@ -2098,15 +2163,17 @@ async def handle_search(request: web.Request) -> web.Response:
     if _provider is None or _vector_index is None:
         return web.json_response({"error": "Not initialized"}, status=503)
 
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    body = await _json_body(request)
+    if isinstance(body, web.Response):
+        return body
 
     namespace = body.get("namespace", "default")
     query = body.get("query")
     if not isinstance(query, str) or not query.strip():
         return web.json_response({"error": "'query' must be a non-empty string"}, status=400)
+    refused = _too_much([query])
+    if refused is not None:
+        return refused
 
     limit = min(int(body.get("limit", 10)), 500)
     min_similarity = float(body.get("min_similarity", 0.3))
@@ -2124,10 +2191,9 @@ async def handle_remove(request: web.Request) -> web.Response:
     if _vector_index is None:
         return web.json_response({"error": "Not initialized"}, status=503)
 
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    body = await _json_body(request)
+    if isinstance(body, web.Response):
+        return body
 
     namespace = body.get("namespace", "default")
     ids = body.get("ids")
@@ -2147,10 +2213,9 @@ async def handle_purge(request: web.Request) -> web.Response:
     if _vector_index is None:
         return web.json_response({"error": "Not initialized"}, status=503)
 
-    try:
-        body = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    body = await _json_body(request)
+    if isinstance(body, web.Response):
+        return body
 
     namespace = body.get("namespace")
     if not isinstance(namespace, str) or not namespace.strip():
@@ -2180,7 +2245,7 @@ def add_rest_routes(app: web.Application) -> None:
 def build_http_app(auth_token: str | None) -> web.Application:
     """The REST application: every route behind the same bearer middleware."""
     middlewares = [aiohttp_bearer_middleware(auth_token)] if auth_token else []
-    app = web.Application(middlewares=middlewares)
+    app = web.Application(middlewares=middlewares, client_max_size=MAX_BODY_BYTES)
     add_rest_routes(app)
     return app
 
@@ -2216,7 +2281,7 @@ async def run_http_server(port: int, host: str | None = None) -> None:
 # MCP Server
 # ============================================================
 
-registry = ToolRegistry("cloto-mcp-embedding")
+registry = ToolRegistry("cloto-mcp-embedding", version=__version__)
 
 
 @registry.tool(
@@ -2424,8 +2489,6 @@ async def _run_streamable_http() -> None:
     /embedding/mcp and /embedding so it can coexist with other services
     behind path-based reverse proxies.
     """
-    global _provider, _vector_index
-
     import contextlib
     from collections.abc import AsyncIterator
 
@@ -2443,12 +2506,7 @@ async def _run_streamable_http() -> None:
     auth_token = resolve_auth_token()
     check_startup("Streamable HTTP MCP", f"{host}:{port}", auth_token)
 
-    _provider = create_provider()
-    await _provider.initialize()
-
-    if EMBEDDING_INDEX_ENABLED:
-        _vector_index = VectorIndex(EMBEDDING_INDEX_DB_PATH)
-        await _vector_index.initialize()
+    await open_backends()
 
     session_manager = StreamableHTTPSessionManager(
         app=registry.server,
@@ -2499,20 +2557,24 @@ async def _run_streamable_http() -> None:
     try:
         await server.serve()
     finally:
-        if _vector_index:
-            await _vector_index.shutdown()
-        await _provider.shutdown()
+        await close_backends()
         logger.info("Embedding Streamable HTTP server shut down")
 
 
 async def open_backends() -> None:
     """Load the provider and, when the index is enabled, open it."""
     global _provider, _vector_index
-    _provider = create_provider()
-    await _provider.initialize()
-    if EMBEDDING_INDEX_ENABLED:
-        _vector_index = VectorIndex(EMBEDDING_INDEX_DB_PATH)
-        await _vector_index.initialize()
+    try:
+        _provider = create_provider()
+        await _provider.initialize()
+        if EMBEDDING_INDEX_ENABLED:
+            _vector_index = VectorIndex(EMBEDDING_INDEX_DB_PATH)
+            await _vector_index.initialize()
+    except BaseException:
+        # An index that failed part way, on a file that is not a database for one,
+        # has its connection open, and the connection's thread keeps the process.
+        await close_backends()
+        raise
 
 
 async def close_backends() -> None:
@@ -2565,7 +2627,10 @@ async def main():
             await http_task
         except asyncio.CancelledError:
             pass
-        await close_backends()
+        finally:
+            # Also when the endpoint had failed, on a port already taken for one: an
+            # index left open keeps the process running after its client is gone.
+            await close_backends()
         logger.info("Embedding server shut down")
 
 

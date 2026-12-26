@@ -23,7 +23,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from cembedding import __version__, server, service
-from cembedding._vendored_mcp_common import fileperms, resident, service_proof
+from cembedding._vendored_mcp_common import fileperms, listen, resident, service_proof
 
 PORT = 4321
 TOKEN = "the-token"
@@ -188,9 +188,16 @@ def home(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "create_provider", lambda: provider)
     monkeypatch.setattr(service, "IDLE_SECS", 3600.0)
     monkeypatch.setattr(service, "IDLE_CHECK_SECS", 0.02)
-    # serve() turns downloading off for the rest of the process; put it back after.
+    # serve() turns downloading off and moves the defaults for the rest of the
+    # process; put them back after.
     monkeypatch.setattr(server, "MODEL_DOWNLOAD_ALLOWED", True)
-    return provider
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_DB_PATH", server.EMBEDDING_INDEX_DB_PATH)
+    monkeypatch.setattr(server, "ONNX_MODEL_DIR", server.ONNX_MODEL_DIR)
+    monkeypatch.setattr(server, "_MODEL_DIRS", dict(server._MODEL_DIRS))
+    monkeypatch.setattr(server, "_vector_index", None)
+    umask = os.umask(0o022)  # the usual one, which lets others read a new file
+    yield provider
+    os.umask(umask)
 
 
 async def _record(task, within=5.0):
@@ -500,6 +507,147 @@ async def test_the_service_stops_under_the_start_lock(home):
     assert resident.load_record(service.record_path()) is None
 
 
+async def test_a_client_that_keeps_the_start_lock_does_not_keep_the_service(home, monkeypatch, caplog):
+    monkeypatch.setattr(service, "STOP_LOCK_WAIT_SECS", 0.3)
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    fd = fileperms.open_lock(service.start_lock_path())
+    try:
+        assert fileperms.try_lock_file(fd)
+        assert (await _stop_asked(f"http://127.0.0.1:{info['port']}", info["token"])).status_code == 200
+        await _stopped(task)
+        assert resident.load_record(service.record_path()) is None
+        assert resident.liveness_held(service.alive_path()) is False
+        assert "the start lock was not taken" in caplog.text
+    finally:
+        os.close(fd)
+
+
+async def test_a_start_that_fails_after_the_model_loaded_says_why_and_ends_at_once(home, monkeypatch, caplog):
+    # The record cannot be written, and the client that started the service holds the
+    # start lock while it waits for it to come up or to end.
+    monkeypatch.setattr(service, "STOP_LOCK_WAIT_SECS", 6.0)
+    os.makedirs(service.record_path())
+    logged_before_closing = []
+    shutdown = home.shutdown
+
+    async def recorded_shutdown():
+        logged_before_closing.append("cannot start: " in caplog.text)
+        await shutdown()
+
+    monkeypatch.setattr(home, "shutdown", recorded_shutdown)
+    fd = fileperms.open_lock(service.start_lock_path())
+    try:
+        assert fileperms.try_lock_file(fd)
+        started = time.monotonic()
+        with pytest.raises(OSError) as failed:
+            await service.serve()
+        assert time.monotonic() - started < 4.0
+    finally:
+        os.close(fd)
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert errors == [f"The CEmbedding service cannot start: {failed.value}"]
+    assert logged_before_closing[0] and home.closed
+    assert resident.liveness_held(service.alive_path()) is False
+
+
+@pytest.mark.parametrize("failing", [(listen, "loopback"), (server, "move_defaults_to")])
+async def test_whatever_keeps_the_service_from_starting_is_logged(failing, home, monkeypatch, caplog):
+    def fail(*args):
+        raise OSError("no such luck")
+
+    monkeypatch.setattr(*failing, fail)
+    with pytest.raises(OSError, match="no such luck"):
+        await asyncio.wait_for(service.serve(), 5)
+    assert "The CEmbedding service cannot start: no such luck" in caplog.text
+    assert resident.liveness_held(service.alive_path()) is False
+
+
+async def test_the_index_is_closed_before_another_service_can_start(home, monkeypatch):
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_ENABLED", True)
+    monkeypatch.setattr(service, "IDLE_SECS", 0.05)
+    held = []
+    shutdown = server.VectorIndex.shutdown
+
+    async def recorded_shutdown(index):
+        if index._db is not None:
+            held.append((resident.liveness_held(service.alive_path()), resident.load_record(service.record_path())))
+        await shutdown(index)
+
+    monkeypatch.setattr(server.VectorIndex, "shutdown", recorded_shutdown)
+    await _stopped(asyncio.create_task(service.serve()))
+    # Closed while no other service could take the liveness lock, with the record gone.
+    assert held == [(True, None)]
+    assert resident.liveness_held(service.alive_path()) is False
+
+
+# --- where the index and the model are -----------------------------------------
+
+
+async def _asked(info, path, body):
+    async with httpx.AsyncClient(transport=service_proof.AsyncProvingTransport(info["token"]), trust_env=False) as c:
+        auth = {"Authorization": f"Bearer {info['token']}"}
+        answer = await c.post(f"http://127.0.0.1:{info['port']}{path}", json=body, headers=auth)
+    assert answer.status_code == 200, answer.text
+    return answer.json()
+
+
+async def test_the_index_does_not_depend_on_the_folder_the_service_is_started_in(home, monkeypatch, tmp_path):
+    monkeypatch.delenv("EMBEDDING_INDEX_DB_PATH", raising=False)
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_ENABLED", True)
+    found = []
+    for folder in ("a", "b"):
+        (tmp_path / folder).mkdir()
+        monkeypatch.chdir(tmp_path / folder)
+        task = asyncio.create_task(service.serve())
+        info = await _record(task)
+        if folder == "a":
+            await _asked(info, "/index", {"items": [{"id": "x", "text": "ab"}]})
+        found.append([hit["id"] for hit in (await _asked(info, "/search", {"query": "ab"}))["results"]])
+        assert (await _stop_asked(f"http://127.0.0.1:{info['port']}", info["token"])).status_code == 200
+        await _stopped(task)
+        assert os.listdir(tmp_path / folder) == []
+    assert found == [["x"], ["x"]]
+    assert os.path.exists(os.path.join(service.service_dir(), "embedding_index.db"))
+
+
+@pytest.mark.skipif(not fileperms.mode_bits_are_enforced(), reason="mode bits are not the access control here")
+async def test_the_index_is_private_in_a_folder_others_can_enter(home, monkeypatch, caplog):
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_ENABLED", True)
+    monkeypatch.delenv("EMBEDDING_INDEX_DB_PATH", raising=False)
+    monkeypatch.setenv("EMBEDDING_SIDECAR_MIN_ROWS", "1")
+    caplog.set_level(logging.INFO)
+    # As the documented model download leaves it.
+    os.makedirs(os.path.join(service.service_dir(), "models"))
+    assert os.stat(service.service_dir()).st_mode & 0o777 == 0o755
+    task = asyncio.create_task(service.serve())
+    info = await _record(task)
+    await _asked(info, "/index", {"items": [{"id": "a", "text": "hello"}]})
+    path = os.path.join(service.service_dir(), "embedding_index.db")
+    # The log names the file, as it may not be the one a client expects.
+    assert f"VectorIndex loaded: 0 vectors across 0 namespaces in {path} " in caplog.text
+    names = {"embedding_index.db", "embedding_index.db-wal", "embedding_index.db-shm"}
+    assert names <= set(os.listdir(service.service_dir()))
+    service.IDLE_SECS = 0.05
+    for _ in range(2):  # as it runs, and once stopped, when the sidecar is written
+        for name in os.listdir(service.service_dir()):
+            if name != "models":
+                assert os.stat(os.path.join(service.service_dir(), name)).st_mode & 0o077 == 0, name
+        await _stopped(task)
+    assert os.path.exists(f"{path}.sidecar")
+
+
+async def test_an_index_path_the_user_set_is_used_as_it_is(home, monkeypatch, tmp_path):
+    monkeypatch.setenv("EMBEDDING_INDEX_DB_PATH", "mine/index.db")
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_DB_PATH", "mine/index.db")  # as read at import
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_ENABLED", True)
+    monkeypatch.setattr(service, "IDLE_SECS", 0.05)
+    monkeypatch.chdir(tmp_path)
+    await _stopped(asyncio.create_task(service.serve()))
+    assert (tmp_path / "mine" / "index.db").exists()
+    assert not os.path.exists(os.path.join(service.service_dir(), "embedding_index.db"))
+
+
 # --- a real process ------------------------------------------------------------
 
 
@@ -566,6 +714,103 @@ def test_a_started_process_stops_when_asked(tmp_path):
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+def _start(home, cwd, **settings):
+    """A server process of this test's own, in its own home directory."""
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "EMBEDDING_PROVIDER": "api_openai",
+        "EMBEDDING_API_KEY": "unused",
+        **settings,
+    }
+    if os.name == "nt":
+        env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(service.__file__)))
+    return subprocess.Popen(
+        [sys.executable, "-m", "cembedding"],
+        env={**env, "PYTHONPATH": root},
+        cwd=cwd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a folder this user cannot write to")
+def test_the_service_starts_in_a_folder_it_cannot_write_to(tmp_path):
+    cwd = tmp_path / "read-only"
+    cwd.mkdir(mode=0o500)
+    proc = _start(tmp_path, cwd, EMBEDDING_TRANSPORT="resident")
+    try:
+        deadline = time.monotonic() + 30
+        while resident.load_record(str(tmp_path / ".cembedding" / "service.json")) is None:
+            assert proc.poll() is None, proc.stderr.read().decode()
+            assert time.monotonic() < deadline, "the process did not record itself"
+            time.sleep(0.05)
+        assert (tmp_path / ".cembedding" / "embedding_index.db").exists()
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=15) == 0, proc.stderr.read().decode()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
+
+
+@pytest.mark.parametrize("transport", ["resident", "stdio", "streamable-http"])
+def test_a_process_whose_index_does_not_open_ends(transport, tmp_path):
+    # The index's connection has a thread, which kept the failed process running.
+    bad = tmp_path / "bad.db"
+    bad.write_bytes(b"not a database " * 100)
+    proc = _start(tmp_path, tmp_path, EMBEDDING_TRANSPORT=transport, EMBEDDING_INDEX_DB_PATH=str(bad))
+    try:
+        log = proc.communicate(timeout=20)[1].decode()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+    assert proc.returncode == 1 and "file is not a database" in log
+    if transport == "resident":
+        assert "ERROR: The CEmbedding service cannot start: file is not a database" in log
+
+
+def test_the_stdio_server_ends_with_its_client_when_the_rest_port_is_taken(tmp_path):
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        proc = _start(tmp_path, tmp_path, EMBEDDING_HTTP_PORT=str(taken.getsockname()[1]))
+        try:
+            client = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}
+            ask = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": client}
+            proc.stdin.write(json.dumps(ask).encode() + b"\n")
+            proc.stdin.flush()
+            # It serves its client without the endpoint ...
+            assert json.loads(proc.stdout.readline())["result"]["serverInfo"]["version"] == __version__
+            # ... and ends when the client closes stdin.
+            log = proc.communicate(timeout=20)[1].decode()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+    assert proc.returncode == 1 and "error while attempting to bind on address" in log
+
+
+def test_the_streamable_http_server_ends_when_its_port_is_taken(tmp_path):
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = str(taken.getsockname()[1])
+        settings = {"EMBEDDING_MCP_HTTP_HOST": "127.0.0.1", "EMBEDDING_MCP_HTTP_PORT": port}
+        proc = _start(tmp_path, tmp_path, EMBEDDING_TRANSPORT="streamable-http", **settings)
+        try:
+            log = proc.communicate(timeout=20)[1].decode()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+    assert proc.returncode != 0 and "VectorIndex loaded" in log and "error while attempting to bind on address" in log
 
 
 # --- the order it stops in, and what does not apply -----------------------------
@@ -694,6 +939,97 @@ async def test_the_service_refuses_a_question_that_is_not_a_proof(home, monkeypa
     await _stopped(task)
 
 
+# --- what both REST servers answer --------------------------------------------------
+
+
+def _rest_app(which):
+    """The application of the local service or of the endpoint beside stdio, wanting ``TOKEN``."""
+    if which == "service":
+        return service.build_app(TOKEN, PORT, service.State(), asyncio.Event())
+    return server.build_http_app(TOKEN)
+
+
+BOTH_SERVERS = pytest.mark.parametrize("which", ["service", "stdio"])
+
+
+@BOTH_SERVERS
+async def test_a_batch_the_other_limits_allow_is_read(which, home, monkeypatch):
+    monkeypatch.setattr(server, "_provider", home)
+    # 100 texts of 16,000 characters, each escaped: 9.2 MiB.
+    body = json.dumps({"texts": ["\u8a18" * 16_000] * 100})
+    assert len(body) > 9 * 1024 * 1024
+    async with TestClient(TestServer(_rest_app(which))) as client:
+        answer = await client.post("/embed", data=body, headers=_headers())
+        assert answer.status == 200, await answer.text()
+        assert len((await answer.json())["embeddings"]) == 100
+
+
+@BOTH_SERVERS
+async def test_a_body_over_the_limit_is_refused_by_its_size(which, home, monkeypatch):
+    monkeypatch.setattr(server, "_provider", home)
+    async with TestClient(TestServer(_rest_app(which))) as client:
+        answer = await client.post("/embed", data=b" " * (16 * 1024 * 1024 + 1), headers=_headers())
+        assert answer.status == 413
+        assert await answer.json() == {"error": "Request body exceeds limit (max 16 MiB)"}
+
+
+@BOTH_SERVERS
+async def test_a_request_with_more_text_than_a_whole_batch_is_refused(which, home, monkeypatch):
+    # Far below the body limit, which does not bound the memory a tokenizer takes.
+    monkeypatch.setattr(server, "_provider", home)
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_ENABLED", True)
+    index = mock.Mock(index=mock.AsyncMock(return_value=1), search=mock.AsyncMock(return_value=[]))
+    monkeypatch.setattr(server, "_vector_index", index)
+    half = "a" * 800_000
+    bodies = {
+        "/embed": lambda rest: {"texts": [half, rest]},
+        "/count_tokens": lambda rest: {"texts": [half, rest]},
+        "/index": lambda rest: {"items": [{"id": "a", "text": half}, {"id": "b", "text": rest}]},
+        "/search": lambda rest: {"query": half + rest},
+    }
+    async with TestClient(TestServer(_rest_app(which))) as client:
+        for path, body in bodies.items():
+            answer = await client.post(path, json=body(half), headers=_headers())
+            assert answer.status == 200, (path, await answer.text())
+            answer = await client.post(path, json=body(half + "a"), headers=_headers())
+            assert (answer.status, await answer.json()) == (
+                413,
+                {"error": "Text exceeds limit (max 1600000 characters in one request)"},
+            ), path
+
+
+async def test_every_route_with_a_body_tells_one_too_large_from_one_that_is_not_json(home, monkeypatch):
+    monkeypatch.setattr(server, "_provider", home)
+    monkeypatch.setattr(server, "_vector_index", object())
+    monkeypatch.setattr(server, "EMBEDDING_INDEX_ENABLED", True)
+    monkeypatch.setattr(server, "MAX_BODY_BYTES", 1024 * 1024)
+    async with TestClient(TestServer(server.build_http_app(None))) as client:
+        for path in ("/embed", "/count_tokens", "/index", "/search", "/remove", "/purge"):
+            answer = await client.post(path, data=b" " * (1024 * 1024 + 1))
+            assert (answer.status, await answer.json()) == (
+                413,
+                {"error": "Request body exceeds limit (max 1 MiB)"},
+            ), path
+            answer = await client.post(path, data=b"{")
+            assert (answer.status, await answer.json()) == (400, {"error": "Invalid JSON body"}), path
+
+
+@BOTH_SERVERS
+@pytest.mark.parametrize("raw", [b"\xff", TOKEN.encode() + b"\xf6", "t\u00f6k".encode()])
+async def test_a_token_of_other_bytes_is_a_wrong_token(which, raw, home, monkeypatch, caplog):
+    monkeypatch.setattr(server, "_provider", home)
+    async with TestServer(_rest_app(which)) as running:
+        reader, writer = await asyncio.open_connection("127.0.0.1", running.port)
+        try:
+            writer.write(b"GET /capabilities HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n" % PORT)
+            writer.write(b"Authorization: Bearer " + raw + b"\r\n\r\n")
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+        finally:
+            writer.close()
+    assert head.startswith(b"HTTP/1.1 401 ")
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], caplog.text
+
+
 # --- no download ------------------------------------------------------------------
 
 
@@ -743,6 +1079,73 @@ async def test_an_onnx_provider_fetches_a_missing_model_only_where_that_is_allow
     assert fetched == [] and str(tmp_path) in str(refused.value)
 
 
+@pytest.mark.parametrize(("provider", "fetch"), ONNX_PROVIDERS)
+async def test_a_missing_model_is_answered_with_the_command_that_fetches_it(provider, fetch, monkeypatch, tmp_path):
+    from cembedding import download_model
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", types.ModuleType("onnxruntime"))
+    monkeypatch.setattr(server, "MODEL_DOWNLOAD_ALLOWED", False)
+    monkeypatch.setattr(server, "EMBEDDING_MODEL_VARIANT", "int8")  # not the downloader's default
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(FileNotFoundError) as refused:
+        await getattr(server, provider)(os.path.join("models", "mine")).initialize()
+    message = str(refused.value)
+    # The folder is named in full: the reader is not in the folder the service was started in.
+    assert f"not found at {os.path.abspath(os.path.join('models', 'mine'))}," in message
+    assert "With ONNX_MODEL_DIR set to that folder, run: " in message
+    # The command, given to the downloader, fetches this provider's model.
+    command, _, arguments = message.partition("run: ")[2].partition("cembedding.download_model ")
+    assert command == "python -m "
+    fetched = []
+    for name in dict(ONNX_PROVIDERS).values():
+        monkeypatch.setattr(download_model, name, lambda name=name, **kwargs: fetched.append((name, kwargs)) or True)
+    monkeypatch.setattr(sys, "argv", ["download_model", *arguments.split()])
+    with pytest.raises(SystemExit) as done:
+        download_model.main()
+    assert done.value.code == 0
+    variant = {"variant": "int8"} if fetch == "download_jina_v5_nano" else {}
+    assert fetched == [(fetch, variant)]
+
+
+@pytest.mark.parametrize(
+    ("provider", "graph", "arguments"),
+    [
+        ("OnnxMiniLMProvider", "model.onnx", "--model miniml"),
+        ("OnnxBgeM3Provider", "model.onnx", "--model bge-m3"),
+        ("OnnxJinaV5NanoProvider", "model_quantized.onnx", "--model jina-v5-nano --variant int8"),
+    ],
+)
+async def test_a_model_the_server_cannot_fetch_is_answered_the_same_way(
+    provider, graph, arguments, monkeypatch, tmp_path
+):
+    from cembedding import download_model
+
+    # Outside the local service, where the download itself does not import.
+    monkeypatch.setitem(sys.modules, "onnxruntime", types.ModuleType("onnxruntime"))
+    monkeypatch.setattr(server, "EMBEDDING_MODEL_VARIANT", "int8")
+    bare = types.ModuleType("cembedding.download_model")
+    bare.JINA_VARIANT_STEMS = download_model.JINA_VARIANT_STEMS  # read before the download is tried
+    monkeypatch.setitem(sys.modules, "cembedding.download_model", bare)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(FileNotFoundError) as refused:
+        await getattr(server, provider)("models").initialize()
+    where = os.path.join(os.path.abspath("models"), graph)
+    command = f"python -m cembedding.download_model {arguments}"
+    assert str(refused.value) == f"ONNX model not found at {where}. Download with: {command}"
+
+
+@pytest.mark.parametrize(
+    ("provider", "missing", "extra"),
+    [(name, "onnxruntime", "onnx") for name, _ in ONNX_PROVIDERS] + [("MlxBgeM3Provider", "mlx_embeddings", "mlx")],
+)
+async def test_a_missing_package_is_answered_with_the_extra_that_installs_it(provider, missing, extra, monkeypatch):
+    monkeypatch.setitem(sys.modules, missing, None)
+    with pytest.raises(ImportError) as refused:
+        await getattr(server, provider)("anywhere").initialize()
+    # One line, which a client reads out of the log, and nothing else to install.
+    assert re.fullmatch(rf'\w+ provider requires: uv pip install "cembedding\[{extra}\]"', str(refused.value))
+
+
 async def test_the_mlx_provider_loads_only_a_directory_where_fetching_is_not_allowed(monkeypatch, tmp_path):
     loaded = []
     utils = types.ModuleType("mlx_embeddings.utils")
@@ -754,6 +1157,9 @@ async def test_the_mlx_provider_loads_only_a_directory_where_fetching_is_not_all
     with pytest.raises(FileNotFoundError, match="does not download models"):
         await server.MlxBgeM3Provider(server.MLX_BGE_M3_REPO).initialize()
     assert loaded == []
+    # There is no download of this server's for it, so the message names another.
+    with pytest.raises(FileNotFoundError, match=r"`hf download .* and set MLX_MODEL_DIR to that folder"):
+        await server.MlxBgeM3Provider(str(tmp_path / "absent")).initialize()
     await server.MlxBgeM3Provider(str(tmp_path)).initialize()
     assert loaded == [str(tmp_path)]
     monkeypatch.setattr(server, "MODEL_DOWNLOAD_ALLOWED", True)
