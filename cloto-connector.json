@@ -4,7 +4,7 @@
   "id": "cembedding",
   "name": "CEmbedding",
   "description": "Local-first embedding server: vector generation + index/search over HTTP (ONNX on-device or API providers). The reference /embed and remote /search server for CPersona.",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "category": "tool",
   "trust_level": "core",
   "magic_seal": "sha256:f75b48b630e7b1cf539577121ffddede7e35a72aadc92733d064359145ff5e64",
@@ -149,5 +149,5 @@
     }
   ],
   "auto_restart": true,
-  "changelog": "v0.10.0: Adds a local service (EMBEDDING_TRANSPORT=resident) that one user's clients share: it is started when a client needs it, listens on this machine only, answers only clients that hold its token, never downloads a model, stops after 30 minutes without use, and stays stopped while ~/.cembedding/service.hold is there. Every transport: REST bodies up to 16 MiB are read (1 MiB before) and a larger one gets 413, as does a request of more than 1,600,000 characters; a bearer token that is not UTF-8 gets 401 instead of 500; the server ends when its index cannot be opened, and the stdio server ends with its client also when the REST port was taken; the MCP handshake reports this package's version instead of the SDK's. The tools, the REST answers and the vectors do not change."
+  "changelog": "v0.10.1: ONNX Runtime, whose official builds send usage data to Microsoft by default, is loaded with that turned off (ORT_DISABLE_TELEMETRY=1), unless the variable is already set. On Windows, a missing Visual C++ runtime is named in the error, and the libraries of the msvc-runtime package are found where it puts them. The tools, the REST answers and the vectors do not change."
 }
