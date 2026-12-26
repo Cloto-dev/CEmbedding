@@ -206,6 +206,37 @@ def move_defaults_to(directory: str) -> None:
         ONNX_MODEL_DIR = folder
 
 
+def _load_onnxruntime():
+    """Import ONNX Runtime. Every import of it goes through here.
+
+    Its official builds send usage data to Microsoft unless this variable is set
+    before it loads. A value the user set is kept.
+
+    On Windows it needs the Visual C++ runtime, which a new computer may not have.
+    The ``msvc-runtime`` package puts those libraries in ``sys.prefix``, where
+    Windows does not look for a library that an extension module needs.
+    """
+    os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+    if sys.platform == "win32" and os.path.isfile(os.path.join(sys.prefix, "msvcp140.dll")):
+        os.add_dll_directory(sys.prefix)
+    import onnxruntime
+
+    return onnxruntime
+
+
+def _onnx_import_error(provider: str, error: ImportError) -> ImportError:
+    """What to tell the user when the imports of an ONNX provider failed."""
+    if isinstance(error, ModuleNotFoundError):
+        return ImportError(f'{provider} provider requires: uv pip install "cembedding[onnx]"')
+    text = f"{provider} provider: ONNX Runtime is installed but does not load: {error}"
+    if sys.platform == "win32":
+        text += (
+            ". It needs the Microsoft Visual C++ Redistributable: install it from"
+            " https://aka.ms/vc14/vc_redist.x64.exe, or run: uv pip install msvc-runtime"
+        )
+    return ImportError(text)
+
+
 def _select_ort_providers() -> list:
     """Select ONNX Runtime execution providers with cross-platform fallback.
 
@@ -230,8 +261,7 @@ def _select_ort_providers() -> list:
     return ["CPUExecutionProvider"] so the caller can still attempt to load.
     """
     try:
-        import onnxruntime as ort
-
+        ort = _load_onnxruntime()
         available = set(ort.get_available_providers())
     except Exception:
         return ["CPUExecutionProvider"]
@@ -734,10 +764,10 @@ class OnnxMiniLMProvider(EmbeddingProvider):
 
     async def initialize(self) -> None:
         try:
-            import onnxruntime  # noqa: F401  # availability check; the session is built by _create_ort_session
+            _load_onnxruntime()  # an availability check; the session is built later
             from tokenizers import Tokenizer
-        except ImportError:
-            raise ImportError('onnx_miniml provider requires: uv pip install "cembedding[onnx]"')
+        except ImportError as e:
+            raise _onnx_import_error("onnx_miniml", e) from e
 
         model_path = os.path.join(self._model_dir, "model.onnx")
         tokenizer_path = os.path.join(self._model_dir, "tokenizer.json")
@@ -865,7 +895,7 @@ def _ort_session_options():
     Kept in one place so the three ONNX providers cannot drift apart in how
     they configure the runtime.
     """
-    import onnxruntime as ort
+    ort = _load_onnxruntime()
 
     options = ort.SessionOptions()
     if ONNX_INTRA_OP_THREADS:
@@ -891,7 +921,7 @@ def _create_ort_session(model_path: str, providers: list):
     stages catch errors raised while the session is built, not a run that
     hangs afterwards.
     """
-    import onnxruntime as ort
+    ort = _load_onnxruntime()
 
     options = _ort_session_options()
     if "CoreMLExecutionProvider" in providers:
@@ -1026,10 +1056,10 @@ class OnnxBgeM3Provider(EmbeddingProvider):
 
     async def initialize(self) -> None:
         try:
-            import onnxruntime  # noqa: F401
+            _load_onnxruntime()  # an availability check; the session is built later
             from tokenizers import Tokenizer
-        except ImportError:
-            raise ImportError('onnx_bge_m3 provider requires: uv pip install "cembedding[onnx]"')
+        except ImportError as e:
+            raise _onnx_import_error("onnx_bge_m3", e) from e
 
         model_dir_abs = os.path.abspath(self._model_dir)
         model_path = os.path.join(model_dir_abs, "model.onnx")
@@ -1134,10 +1164,10 @@ class OnnxJinaV5NanoProvider(EmbeddingProvider):
 
     async def initialize(self) -> None:
         try:
-            import onnxruntime  # noqa: F401  # availability check — session is created in _create_session_with_fallback
+            _load_onnxruntime()  # an availability check; the session is built later
             from tokenizers import Tokenizer
-        except ImportError:
-            raise ImportError('onnx_jina_v5_nano provider requires: uv pip install "cembedding[onnx]"')
+        except ImportError as e:
+            raise _onnx_import_error("onnx_jina_v5_nano", e) from e
 
         from cembedding.download_model import JINA_VARIANT_STEMS
 

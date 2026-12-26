@@ -100,6 +100,9 @@ Point any client (e.g. CPersona's `CPERSONA_EMBEDDING_URL` / generic `EMBEDDING_
 **Prerequisites:** Python 3.10 or later. CI runs 3.10 and 3.12; 3.13 and 3.14 work as
 well. On an Intel Mac, on-device ONNX needs Python 3.13 or older (with uv, add
 `--python 3.13` to the `uvx` commands below): ONNX Runtime has no Intel Mac build for 3.14.
+On Windows, ONNX Runtime needs the
+[Microsoft Visual C++ Redistributable](https://aka.ms/vc14/vc_redist.x64.exe). Without
+administrator rights, install the `msvc-runtime` package beside `cembedding` instead.
 
 ```bash
 # Download a model into ./data/models (bge-m3: MIT-licensed, multilingual)
@@ -224,6 +227,7 @@ Vectors already indexed with one precision stay usable with another (the mixed-p
 | `ONNX_INTRA_OP_THREADS` | `0` | ONNX Runtime intra-op threads. `0` = runtime default (physical cores). Set it when the process runs under a CPU quota the runtime cannot see (container limit, shared host) |
 | `ONNX_GRAPH_OPT_LEVEL` | `all` | ONNX Runtime graph optimization: `disable` / `basic` / `extended` / `all`. Lower it only to compare against an un-fused graph |
 | `ONNX_ALLOW_SPINNING` | `0` | Whether ONNX Runtime's worker threads keep spinning on the CPU after a run, waiting for the next one. `1` restores the runtime's default. Off, the cores are free as soon as a request is answered: on a 4-core Intel host the spinning held 3 cores for about 1.4 s after each query, and a recall that embedded its query and then searched took a median of 1.58 s against 1.94 s with it. Embed calls were not slower without it (79-81 ms back to back through the server, in either setting) |
+| `ORT_DISABLE_TELEMETRY` | `1` | ONNX Runtime's own setting. Its official builds [send usage data to Microsoft](https://github.com/microsoft/onnxruntime/blob/main/docs/Privacy.md) unless it is `1`, which CEmbedding sets when the variable is not set |
 | `EMBEDDING_MAX_BATCH` | `64` | Most texts one model run may carry when concurrent requests are merged into it. Local providers run one pass at a time, so requests that arrive while a pass is in flight share the next one instead of each paying for a pass (nothing waits for a batch to fill, and one request is never split). The low bits of a vector (about 1e-7 on the CPU provider, 1e-6 on accelerator providers) can depend on the batch the text ran in, as they already did for multi-text requests. A graph that quantizes activations at run time (the int8 bge-m3 graph) computes one scale over the whole batch, so the server runs it one text at a time: each text gets the vector it gets alone, whether or not its request was merged or sent beside other texts. Measured on the CPU provider, one text at a time took within 7% of a batch of 64 short texts and less than half the time of a batch of 16 long ones, since no text is padded to the longest. `0` disables merging, for a client that needs the same request to give the same bits |
 | `EMBEDDING_API_KEY` | — | Required for `api_openai` |
 | `EMBEDDING_API_URL` | `https://api.openai.com/v1/embeddings` | API endpoint for `api_openai` |
