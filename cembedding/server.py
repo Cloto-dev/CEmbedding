@@ -232,7 +232,7 @@ def _onnx_import_error(provider: str, error: ImportError) -> ImportError:
     if sys.platform == "win32":
         text += (
             ". It needs the Microsoft Visual C++ Redistributable: install it from"
-            " https://aka.ms/vs/17/release/vc_redist.x64.exe, or run: uv pip install msvc-runtime"
+            " https://aka.ms/vc14/vc_redist.x64.exe, or run: uv pip install msvc-runtime"
         )
     return ImportError(text)
 

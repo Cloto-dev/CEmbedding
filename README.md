@@ -101,7 +101,7 @@ Point any client (e.g. CPersona's `CPERSONA_EMBEDDING_URL` / generic `EMBEDDING_
 well. On an Intel Mac, on-device ONNX needs Python 3.13 or older (with uv, add
 `--python 3.13` to the `uvx` commands below): ONNX Runtime has no Intel Mac build for 3.14.
 On Windows, ONNX Runtime needs the
-[Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe). Without
+[Microsoft Visual C++ Redistributable](https://aka.ms/vc14/vc_redist.x64.exe). Without
 administrator rights, install the `msvc-runtime` package beside `cembedding` instead.
 
 ```bash
