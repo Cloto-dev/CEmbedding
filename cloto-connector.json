@@ -4,7 +4,7 @@
   "id": "cembedding",
   "name": "CEmbedding",
   "description": "Local-first embedding server: vector generation + index/search over HTTP (ONNX on-device or API providers). The reference /embed and remote /search server for CPersona.",
-  "version": "0.9.3",
+  "version": "0.10.0",
   "category": "tool",
   "trust_level": "core",
   "magic_seal": "sha256:f75b48b630e7b1cf539577121ffddede7e35a72aadc92733d064359145ff5e64",
@@ -149,5 +149,5 @@
     }
   ],
   "auto_restart": true,
-  "changelog": "v0.9.3: Dependency bounds only; no code changed. tokenizers is held below 1.0 in the onnx, onnx-gpu and dev extras: tokenizers 1.0.0 (released 2026-12-15) removed Tokenizer.enable_padding, enable_truncation, encode_batch and num_special_tokens_to_add, which every local ONNX provider calls when it loads, so a fresh install of 0.9.2 with an ONNX extra failed at startup. mcp now requires 1.30.0 or later and stays below 2.0 (it was below 1.27): 1.30.0 is the first 1.x release carrying the SDK's fixes for its published advisories on the HTTP transports this server can run, and the old ceiling kept CEmbedding from installing beside other MCP servers that already require mcp 1.30."
+  "changelog": "v0.10.0: Adds a local service (EMBEDDING_TRANSPORT=resident) that one user's clients share: it is started when a client needs it, listens on this machine only, answers only clients that hold its token, never downloads a model, stops after 30 minutes without use, and stays stopped while ~/.cembedding/service.hold is there. Every transport: REST bodies up to 16 MiB are read (1 MiB before) and a larger one gets 413, as does a request of more than 1,600,000 characters; a bearer token that is not UTF-8 gets 401 instead of 500; the server ends when its index cannot be opened, and the stdio server ends with its client also when the REST port was taken; the MCP handshake reports this package's version instead of the SDK's. The tools, the REST answers and the vectors do not change."
 }
